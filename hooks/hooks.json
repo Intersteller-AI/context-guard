@@ -1,0 +1,16 @@
+{
+  "description": "Warn the user before the context window fills up",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/context-guard.js\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "context-guard",
+  "version": "1.0.0",
+  "description": "Warns you before Claude Code's context window fills up, and helps you hand off to a fresh chat.",
+  "license": "GPL-3.0-or-later",
+  "author": "Priyanshu Sahu",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node tests/run-tests.js",
+    "report": "node scripts/context-guard.js --report"
+  },
+  "keywords": [
+    "claude-code",
+    "claude",
+    "context-window",
+    "tokens",
+    "hook",
+    "plugin"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Intersteller-AI/context-guard.git"
+  },
+  "homepage": "https://github.com/Intersteller-AI/context-guard#readme",
+  "bugs": "https://github.com/Intersteller-AI/context-guard/issues"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "context-guard",
+  "owner": { "name": "Intersteller-AI", "url": "https://github.com/Intersteller-AI" },
+  "plugins": [
+    {
+      "name": "context-guard",
+      "source": "./",
+      "description": "Warns you before Claude Code's context window fills up and helps you hand off to a fresh chat."
+    }
+  ]
+}

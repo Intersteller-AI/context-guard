@@ -1,0 +1,214 @@
+# How context-guard works
+
+This is the full technical guide: what happens on every message, where the numbers come from, and why it's built the way it is. If you want to contribute, read this first.
+
+- [The big picture](#the-big-picture)
+- [Project layout](#project-layout)
+- [Step by step: one message](#step-by-step-one-message)
+- [Where the token count comes from](#where-the-token-count-comes-from)
+- [How the window size is detected](#how-the-window-size-is-detected)
+- [Warning once per level](#warning-once-per-level)
+- [Talking to the user and to Claude](#talking-to-the-user-and-to-claude)
+- [The skill and handoff summaries](#the-skill-and-handoff-summaries)
+- [Safety guarantees](#safety-guarantees)
+- [Design decisions](#design-decisions)
+- [Testing](#testing)
+
+---
+
+## The big picture
+
+context-guard has two parts:
+
+| Part | Kind | Runs when | Job |
+|---|---|---|---|
+| `scripts/context-guard.js` | **Hook** (a script Claude Code runs automatically) | Before every message you send | Measure context usage, warn at thresholds |
+| `skills/context-guard/SKILL.md` | **Skill** (instructions Claude loads when relevant) | When you ask "how full is my context?" or "write a handoff" | Report usage, write a handoff summary |
+
+Why both? A skill only runs when Claude decides to use it, so it **cannot** watch every message. A hook runs on every message whatever Claude decides. Watching needs the hook, and the handoff, which needs judgement, needs Claude, so it lives in the skill.
+
+## Project layout
+
+```
+context-guard/
+├── .claude-plugin/
+│   ├── plugin.json          # plugin manifest (name, version, license)
+│   └── marketplace.json     # makes the repo installable with /plugin marketplace add
+├── hooks/
+│   └── hooks.json           # registers the UserPromptSubmit hook when installed as a plugin
+├── scripts/
+│   └── context-guard.js     # the whole engine: one file, zero dependencies
+├── skills/
+│   └── context-guard/
+│       └── SKILL.md         # the on-demand check + handoff skill
+├── tests/
+│   └── run-tests.js         # end-to-end tests (npm test)
+└── docs/
+    └── HOW-IT-WORKS.md      # this file
+```
+
+## Step by step: one message
+
+1. **You press Enter.** Claude Code fires the `UserPromptSubmit` hook *before* sending your message to the model.
+2. **Claude Code runs** `node context-guard.js` and pipes in JSON on stdin:
+   ```json
+   { "session_id": "4f50…", "transcript_path": "C:/Users/you/.claude/projects/…/4f50….jsonl",
+     "cwd": "C:/code/my-project", "prompt": "…" }
+   ```
+3. **The script reads the end of the transcript** (the last 4 MB at most; transcripts can be huge) and walks backwards to the most recent assistant reply from the main conversation.
+4. **It adds up the tokens** in that reply's usage block (see the next section).
+5. **It works out the window size** from an env var, your Claude Code settings, or a default.
+6. **It computes the percentage** and compares it with the thresholds (60/80/90 by default).
+7. **If no new threshold has been crossed**, it exits silently with code 0. This is what happens almost every time.
+8. **If a new threshold was crossed**, it records that in a small state file and prints JSON telling Claude Code to show you a warning and give Claude a note.
+9. **Your message is sent as normal.** The hook never blocks it.
+
+## Where the token count comes from
+
+Claude Code writes every session to a JSON Lines file under `~/.claude/projects/<project>/<session-id>.jsonl`. Each assistant reply is one line, and it includes the API's own usage report:
+
+```json
+{
+  "type": "assistant",
+  "isSidechain": false,
+  "message": {
+    "model": "claude-opus-5-5",
+    "usage": {
+      "input_tokens": 2,
+      "cache_creation_input_tokens": 532,
+      "cache_read_input_tokens": 88724,
+      "output_tokens": 284
+    }
+  }
+}
+```
+
+The context the model was looking at for that reply is:
+
+```
+input_tokens + cache_creation_input_tokens + cache_read_input_tokens
+```
+
+Most of a long conversation is served from the prompt cache, so `input_tokens` alone is tiny. You have to add all three. `output_tokens` isn't included because that's what Claude wrote, and it becomes part of the *next* request's input.
+
+Entries that are skipped:
+- `isSidechain: true`: subagent conversations, which have their own separate context.
+- Entries with zero tokens: synthetic or error entries.
+- A half-line at the start of the 4 MB tail: it fails to parse and is skipped.
+
+**Why this is better than estimating:** counting characters and dividing by 4 can be off by a lot, and it misses the system prompt, tool definitions and loaded skills, which are often 50k tokens or more. The usage block is the API's own figure, so it includes everything.
+
+## How the window size is detected
+
+The percentage needs a denominator. context-guard uses Claude Code's **`autoCompactWindow`** setting when there is one, because that's the budget auto-compact works against, which is exactly the "100%" you care about.
+
+Lookup order, first match wins:
+
+1. `CONTEXT_GUARD_WINDOW` environment variable.
+2. Settings files, in Claude Code's own precedence order:
+   1. `<project>/.claude/settings.local.json`
+   2. `<project>/.claude/settings.json`
+   3. `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`)
+
+   In each file, `modelSettings.<model>.autoCompactWindow` wins over the top-level `autoCompactWindow`.
+3. Fallback: 200,000, or 1,000,000 once usage passes 200k (only a 1M session can get that far).
+
+**Model matching:** a key matches the model ID exactly, or as a prefix followed by `-`. The longest matching key wins.
+
+| Model in transcript | Settings keys | Used |
+|---|---|---|
+| `claude-opus-5-5` | `claude-opus-5-5` | ✅ exact |
+| `claude-opus-5-5-20260101` | `claude-opus-5-5` | ✅ dated version |
+| `claude-opus-5-5` | `claude-opus-5`, `claude-opus-5-5` | ✅ the longer one |
+| `claude-opus-50` | `claude-opus-5` | ❌ not a match |
+
+Values below 100,000, `"auto"`, or anything that isn't a number are ignored. A settings file that is missing or broken is skipped.
+
+## Warning once per level
+
+Warning on every message after 60% would be noise, and people would learn to ignore it. So the script remembers the highest level it has warned about, in `<temp>/claude-context-guard-<session_id>.json`:
+
+```json
+{ "warned": 80 }
+```
+
+- It warns only when usage crosses a level **higher** than the stored one.
+- If usage drops **below the lowest level** (after `/compact` or `/clear`), it resets to `0`, so the warnings work again for the rest of the session.
+- One file per session, so parallel chats don't interfere with each other.
+
+## Talking to the user and to Claude
+
+When it warns, the script prints one JSON object:
+
+```json
+{
+  "systemMessage": "⚠ context-guard: Context 82% full (820k/1000k tokens). Wrap up …",
+  "hookSpecificOutput": {
+    "hookEventName": "UserPromptSubmit",
+    "additionalContext": "[context-guard] The conversation context is 82% full … end your reply with one short line …"
+  }
+}
+```
+
+- `systemMessage` is shown **to you** in the Claude Code interface.
+- `additionalContext` is given **to Claude** along with your message. Claude still answers your actual question first, then adds a one-line reminder and offers a handoff. That way you see the warning even if you missed the system message, and Claude is ready to help you move.
+
+The note is phrased so Claude doesn't drop your request to talk about context. Your work comes first.
+
+## The skill and handoff summaries
+
+`SKILL.md` tells Claude to:
+
+1. **Measure:** run `context-guard.js --report`, which finds the newest transcript for the current folder and prints usage, model, window and status.
+2. **Advise:** two or three lines based on the same 60/80/90 levels.
+3. **Hand off:** at 80% or above, or whenever asked, write a block for the new chat:
+
+```markdown
+## Handoff from previous chat
+**Goal:** …
+**Done so far:** … (decisions + file paths)
+**Current state:** … (what works, what's broken, last error)
+**Next steps:** …
+**Key facts to keep:** … (names, versions, constraints, preferences)
+```
+
+A good handoff is short (under 40 lines), concrete (paths and commands, not prose), and records *why* decisions were made, so the new chat doesn't reopen them.
+
+## Safety guarantees
+
+These are deliberate, and pull requests must keep them:
+
+- **Never blocks your prompt.** Every error is caught and the script still exits 0. A broken install degrades to silence.
+- **Read-only, apart from one tiny state file** in the OS temp folder.
+- **No network access.** It uses only Node's built-in `fs`, `os` and `path`.
+- **No dependencies**, so nothing to audit and no supply-chain risk.
+- **Bounded work:** it reads at most 4 MB per message, so it's fast even with huge transcripts.
+
+## Design decisions
+
+| Decision | Why | Rejected alternative |
+|---|---|---|
+| `UserPromptSubmit` hook | Runs before your next message, which is the moment the advice is useful | `Stop` hook: it fires after Claude replies, when you may already have walked away |
+| Use the transcript's usage block | Exact, and includes system prompt, tools and skills | Estimating from characters: inaccurate, and misses hidden context |
+| Window from `autoCompactWindow` | Matches when auto-compact actually happens | Hard-coding 200k: very wrong for 1M users |
+| Warn once per level | People ignore warnings that repeat | Warning on every message |
+| Tell Claude too | You can't miss it, and Claude offers the handoff | Showing it only in the interface |
+| Don't auto-start a new chat | It's your decision, and the hook can't do it safely anyway | Forcing a `/clear` |
+| Node.js, single file | Most Claude Code users have Node, and it works the same on Windows, macOS and Linux | Bash (breaks on Windows), Python (often missing on Windows) |
+| GPL-3.0 | Improvements stay open for everyone | MIT (allows closed forks) |
+
+## Testing
+
+```bash
+npm test        # or: node tests/run-tests.js
+```
+
+The suite runs the real script as a separate process, with fake transcripts and a fake config directory (`CLAUDE_CONFIG_DIR`), so it never touches your real settings. It covers:
+
+- warning levels and the message for each level
+- warning only once per level, and re-arming after a compact
+- window detection: per-model, dated IDs, longest key, project overrides, `"auto"`, broken JSON, env override
+- ignoring subagent (sidechain) entries
+- bad input never failing (garbage stdin, missing transcript)
+
+CI runs it on Windows, macOS and Linux with Node 18, 20 and 22.
