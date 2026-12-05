@@ -41,17 +41,51 @@ function sandbox({ user, project, local, lines } = {}) {
   setTranscript(lines || []);
   const sessionId = `${RUN_ID}-${counter}`;
 
-  const run = (env = {}, stdin) => {
+  const envFor = env => {
     const e = { ...process.env, CLAUDE_CONFIG_DIR: cfg, ...env };
-    for (const k of ['CONTEXT_GUARD_WINDOW', 'CONTEXT_GUARD_THRESHOLDS', 'CONTEXT_GUARD_DISABLE']) {
-      if (!(k in env)) delete e[k];
-    }
+    for (const k of Object.keys(e)) if (k.startsWith('CONTEXT_GUARD_') && !(k in env)) delete e[k];
+    return e;
+  };
+  const exec = (args, input, env, opts = {}) =>
+    execFileSync(process.execPath, [SCRIPT, ...args], { input, env: envFor(env), ...opts }).toString().trim();
+
+  const run = (env = {}, stdin) => {
     const input = stdin !== undefined ? stdin
       : JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd });
-    const out = execFileSync(process.execPath, [SCRIPT], { input, env: e }).toString().trim();
+    const out = exec([], input, env);
     return out ? JSON.parse(out) : null;
   };
-  return { run, setTranscript, cwd, cfg };
+  /** Runs one hook mode; `extra` is merged into the hook input (e.g. a different session_id). */
+  const hook = (mode, extra = {}, env = {}) => {
+    const input = JSON.stringify({ session_id: sessionId, transcript_path: transcript, cwd, ...extra });
+    const out = exec(['--hook', mode], input, env);
+    return out ? JSON.parse(out) : null;
+  };
+  /** Runs a CLI mode (--report, --handoff-path) from the sandbox project folder. */
+  const cli = (flag, env = {}) => exec([flag], '', env, { cwd });
+  const dataDir = path.join(cfg, 'context-guard-data', 'handoffs', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  return { run, hook, cli, setTranscript, cwd, cfg, sessionId, dataDir };
+}
+
+function userMsg(text, extra = {}) {
+  return JSON.stringify({ type: 'user', ...extra, message: { role: 'user', content: text } });
+}
+function assistantReply(text, tools = [], tokens = 150000) {
+  return JSON.stringify({
+    type: 'assistant',
+    message: {
+      model: M,
+      usage: { input_tokens: 2, cache_creation_input_tokens: 8, cache_read_input_tokens: tokens - 10 },
+      content: [{ type: 'text', text }, ...tools.map(([name, input]) => ({ type: 'tool_use', name, input }))],
+    },
+  });
+}
+function writeHandoff(s, sessionId, goal, ageMs = 0) {
+  fs.mkdirSync(s.dataDir, { recursive: true });
+  const f = path.join(s.dataDir, 'handoff.md');
+  fs.writeFileSync(f, `<!-- context-guard session: ${sessionId} -->\n## Goal\n${goal}\n## Next steps\n1. ship it\n`);
+  if (ageMs) { const t = new Date(Date.now() - ageMs); fs.utimesSync(f, t, t); }
+  return f;
 }
 
 const windowOf = out => out && Number(out.hookSpecificOutput.additionalContext.match(/of ~(\d+)/)[1]);
@@ -150,6 +184,141 @@ test('CONTEXT_GUARD_WINDOW overrides settings', () => {
 });
 test('usage above 200k with no settings assumes 1M', () => {
   eq(windowOf(sandbox({ lines: [assistant(M, 250000)] }).run(ALWAYS)), 1000000, 'window');
+});
+
+console.log('\nCarry-over: handoff at the top level');
+test('90% note asks Claude to save the handoff file with the session marker', () => {
+  const s = sandbox({ lines: [assistant(M, 185000)] });
+  const note = s.run().hookSpecificOutput.additionalContext;
+  if (!note.includes(path.join(s.dataDir, 'handoff.md'))) throw new Error('handoff path missing: ' + note);
+  if (!note.includes(`<!-- context-guard session: ${s.sessionId} -->`)) throw new Error('session marker missing');
+});
+test('80% note mentions saying "handoff"', () => {
+  const out = sandbox({ lines: [assistant(M, 165000)] }).run();
+  if (!/handoff/.test(out.systemMessage)) throw new Error(out.systemMessage);
+});
+test('CONTEXT_GUARD_HANDOFF=0 restores the paste-it-yourself wording', () => {
+  const out = sandbox({ lines: [assistant(M, 185000)] }).run({ CONTEXT_GUARD_HANDOFF: '0' });
+  if (/handoff\.md/.test(out.hookSpecificOutput.additionalContext)) throw new Error('should not mention the file');
+  if (!/paste it into the new chat/.test(out.systemMessage)) throw new Error(out.systemMessage);
+});
+
+console.log('\nCarry-over: PreCompact snapshot');
+const SNAP_LINES = [
+  userMsg('build the login page'),
+  userMsg('# Some skill text', { isMeta: true }),
+  userMsg('<command-name>/compact</command-name>'),
+  JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', content: 'ok' }] } }),
+  userMsg('subagent prompt', { isSidechain: true }),
+  assistantReply('Working on it.', [['Write', { file_path: '/p/login.js' }], ['Edit', { file_path: '/p/app.js' }]]),
+  userMsg('now add tests'),
+  assistantReply('Tests added; 3 pass.', [['Edit', { file_path: '/p/login.js' }], ['Read', { file_path: '/p/x.js' }]]),
+];
+test('saves requests, changed files and the last reply; skips noise', () => {
+  const s = sandbox({ lines: SNAP_LINES });
+  const out = s.hook('pre-compact', { trigger: 'auto' });
+  if (!out || !/snapshot/.test(out.systemMessage)) throw new Error('expected a systemMessage');
+  const snap = fs.readFileSync(path.join(s.dataDir, 'snapshot.md'), 'utf8');
+  eq(snap.split('\n')[0], `<!-- context-guard session: ${s.sessionId} -->`, 'marker line');
+  for (const want of ['- build the login page', '- now add tests', '- /p/app.js', '- /p/login.js', '> Tests added; 3 pass.', 'before auto-compact']) {
+    if (!snap.includes(want)) throw new Error(`missing "${want}"`);
+  }
+  for (const bad of ['Some skill text', 'command-name', 'subagent prompt', '/p/x.js']) {
+    if (snap.includes(bad)) throw new Error(`should not include "${bad}"`);
+  }
+  if (snap.indexOf('/p/app.js') > snap.indexOf('/p/login.js')) throw new Error('files should be ordered by last change');
+});
+test('shows files inside the project relative to it', () => {
+  const s = sandbox();
+  s.setTranscript([userMsg('edit the readme please'), assistantReply('Done.', [['Edit', { file_path: path.join(s.cwd, 'docs', 'README.md') }]])]);
+  s.hook('pre-compact');
+  const snap = fs.readFileSync(path.join(s.dataDir, 'snapshot.md'), 'utf8');
+  if (!snap.includes('- docs/README.md')) throw new Error('expected a relative path:\n' + snap);
+});
+test('snapshot goal skips short replies like "yes, do it"', () => {
+  const s = sandbox();
+  s.setTranscript([userMsg('please refactor the payment module into smaller files'), assistantReply('Plan ready.'), userMsg('yes, do it')]);
+  s.hook('pre-compact', { session_id: 'earlier' });
+  const out = s.hook('session-start', { source: 'startup' });
+  if (!out.systemMessage.includes('refactor the payment module')) throw new Error(out.systemMessage);
+  if (!out.systemMessage.includes('found an auto-saved snapshot')) throw new Error('article: ' + out.systemMessage);
+});
+test('CONTEXT_GUARD_HANDOFF=0 saves nothing', () => {
+  const s = sandbox({ lines: SNAP_LINES });
+  eq(s.hook('pre-compact', {}, { CONTEXT_GUARD_HANDOFF: '0' }), null, 'output');
+  eq(fs.existsSync(path.join(s.dataDir, 'snapshot.md')), false, 'snapshot exists');
+});
+
+console.log('\nCarry-over: SessionStart offer');
+test('offers a handoff from another session, with its goal, only once', () => {
+  const s = sandbox();
+  const f = writeHandoff(s, 'oldsession', 'Ship the billing page');
+  const out = s.hook('session-start', { source: 'startup' });
+  if (!out) throw new Error('expected an offer');
+  if (!out.systemMessage.includes('Ship the billing page')) throw new Error(out.systemMessage);
+  if (!out.hookSpecificOutput.additionalContext.includes(f)) throw new Error('path missing');
+  eq(out.hookSpecificOutput.hookEventName, 'SessionStart', 'event name');
+  eq(s.hook('session-start', { source: 'startup', session_id: 'another' }), null, 'second offer');
+});
+test('offers again after the handoff is updated', () => {
+  const s = sandbox();
+  writeHandoff(s, 'old1', 'First goal', 60000);
+  s.hook('session-start', { source: 'startup' });
+  writeHandoff(s, 'old2', 'Second goal');
+  const out = s.hook('session-start', { source: 'startup', session_id: 'new2' });
+  if (!out || !out.systemMessage.includes('Second goal')) throw new Error('expected a new offer');
+});
+test('does not offer a handoff written by the same session', () => {
+  const s = sandbox();
+  writeHandoff(s, s.sessionId, 'Mine');
+  eq(s.hook('session-start', { source: 'startup' }), null, 'output');
+});
+test('does not offer a stale handoff (older than the max age)', () => {
+  const s = sandbox();
+  writeHandoff(s, 'old', 'Stale', 80 * 3600 * 1000);
+  eq(s.hook('session-start', { source: 'startup' }), null, 'default 72h');
+  const out = s.hook('session-start', { source: 'startup' }, { CONTEXT_GUARD_HANDOFF_MAX_AGE_HOURS: '100' });
+  if (!out) throw new Error('should offer with a 100h max age');
+});
+test('stays quiet on resume and after compact', () => {
+  const s = sandbox();
+  writeHandoff(s, 'old', 'Goal');
+  eq(s.hook('session-start', { source: 'resume' }), null, 'resume');
+  eq(s.hook('session-start', { source: 'compact' }), null, 'compact');
+});
+test('offers on /clear', () => {
+  const s = sandbox();
+  writeHandoff(s, 'old', 'Goal');
+  if (!s.hook('session-start', { source: 'clear' })) throw new Error('expected an offer');
+});
+test('prefers the newer snapshot over an older handoff', () => {
+  const s = sandbox({ lines: SNAP_LINES });
+  writeHandoff(s, 'old', 'Old handoff goal', 3600 * 1000);
+  s.hook('pre-compact', { session_id: 'compacted' });
+  const out = s.hook('session-start', { source: 'startup' });
+  if (!/auto-saved snapshot/.test(out.systemMessage)) throw new Error(out.systemMessage);
+  if (!out.systemMessage.includes('now add tests')) throw new Error('goal should come from the last request');
+  if (!/mechanical record/.test(out.hookSpecificOutput.additionalContext)) throw new Error('snapshot caveat missing');
+});
+test('no carry-over files: silent', () => {
+  eq(sandbox().hook('session-start', { source: 'startup' }), null, 'output');
+});
+test('dispatches on hook_event_name when no --hook flag is given', () => {
+  const s = sandbox();
+  writeHandoff(s, 'old', 'Via event name');
+  const out = s.run({}, JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'x', cwd: s.cwd }));
+  if (!out || !out.systemMessage.includes('Via event name')) throw new Error('expected an offer');
+});
+
+console.log('\nCLI');
+test('--handoff-path prints the per-project path and creates its folder', () => {
+  const s = sandbox();
+  eq(s.cli('--handoff-path'), path.join(fs.realpathSync(s.cfg), 'context-guard-data', 'handoffs',
+    fs.realpathSync(s.cwd).replace(/[^a-zA-Z0-9]/g, '-'), 'handoff.md'), 'path');
+});
+test('--report shows the handoff status', () => {
+  const s = sandbox();
+  if (!/Handoff: none yet/.test(s.cli('--report'))) throw new Error('expected "none yet"');
 });
 
 console.log('\nRobustness (must never fail)');

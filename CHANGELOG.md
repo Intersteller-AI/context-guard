@@ -5,6 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-05
+
+### Added
+- **Carry-over to a new chat.** At the top warning level (90% by default), Claude saves a structured handoff (goal, done so far, current state, next steps, key facts) to `~/.claude/context-guard-data/handoffs/<project>/handoff.md`. Say "handoff" to save one at any time.
+- **`SessionStart` hook.** When you open a new chat in the same project, it offers the newest handoff ("Say continue to pick up where you left off"). Each handoff is offered once, for up to 72 hours, and never in the session that wrote it.
+- **`PreCompact` hook.** Just before compaction, it saves a mechanical snapshot of your recent requests, the files changed (shown relative to the project) and Claude's last reply, as a safety net.
+- `--handoff-path` command-line mode. `--report` now shows handoff status.
+- Settings: `CONTEXT_GUARD_HANDOFF=0` (warnings only), `CONTEXT_GUARD_HANDOFF_MAX_AGE_HOURS`, `CONTEXT_GUARD_DATA_DIR`.
+- The skill can now save handoffs to the file and continue from them ("continue from last session").
+
+### Changed
+- Hooks pass `--hook <mode>`. The script also dispatches on `hook_event_name`, so v1.0 manual installs keep working unchanged.
+- The test suite has grown to 46 end-to-end tests.
+
 ## [1.0.0] - 2026-12-03
 
 ### Added

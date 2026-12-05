@@ -10,6 +10,7 @@ This is the full technical guide: what happens on every message, where the numbe
 - [Warning once per level](#warning-once-per-level)
 - [Talking to the user and to Claude](#talking-to-the-user-and-to-claude)
 - [The skill and handoff summaries](#the-skill-and-handoff-summaries)
+- [Carry-over to a new chat](#carry-over-to-a-new-chat)
 - [Safety guarantees](#safety-guarantees)
 - [Design decisions](#design-decisions)
 - [Testing](#testing)
@@ -22,10 +23,12 @@ context-guard has two parts:
 
 | Part | Kind | Runs when | Job |
 |---|---|---|---|
-| `scripts/context-guard.js` | **Hook** (a script Claude Code runs automatically) | Before every message you send | Measure context usage, warn at thresholds |
-| `skills/context-guard/SKILL.md` | **Skill** (instructions Claude loads when relevant) | When you ask "how full is my context?" or "write a handoff" | Report usage, write a handoff summary |
+| `context-guard.js --hook prompt` | **Hook** (`UserPromptSubmit`) | Before every message you send | Measure usage, warn at thresholds, ask Claude to save a handoff at the top level |
+| `context-guard.js --hook pre-compact` | **Hook** (`PreCompact`) | Just before compaction | Save a mechanical snapshot of the session |
+| `context-guard.js --hook session-start` | **Hook** (`SessionStart`) | When a new chat starts (or after `/clear`) | Offer the newest handoff or snapshot for this project |
+| `skills/context-guard/SKILL.md` | **Skill** (instructions Claude loads when relevant) | "how full is my context?", "handoff", "continue" | Report usage, write handoffs, continue from them |
 
-Why both? A skill only runs when Claude decides to use it, so it **cannot** watch every message. A hook runs on every message whatever Claude decides. Watching needs the hook, and the handoff, which needs judgement, needs Claude, so it lives in the skill.
+Why both hooks and a skill? A skill only runs when Claude decides to use it, so it **cannot** watch every message. Hooks run whatever Claude decides. Watching and saving snapshots need hooks. Writing a good handoff needs judgement, so Claude writes it, guided by the skill and the hook's note.
 
 ## Project layout
 
@@ -174,12 +177,55 @@ The note is phrased so Claude doesn't drop your request to talk about context. Y
 
 A good handoff is short (under 40 lines), concrete (paths and commands, not prose), and records *why* decisions were made, so the new chat doesn't reopen them.
 
+## Carry-over to a new chat
+
+Added in v1.1. The goal is that moving to a new chat costs one word ("continue") instead of copying and pasting.
+
+### Where files live
+
+```
+~/.claude/context-guard-data/handoffs/<project-key>/
+├── handoff.md     # written by Claude: the good summary
+├── snapshot.md    # written by the PreCompact hook: a mechanical record
+└── offered.json   # {"file": "…/handoff.md", "mtimeMs": 1764913200000}
+```
+
+`<project-key>` is the project folder with every non-alphanumeric character turned into `-`, the same scheme Claude Code uses for `~/.claude/projects/`. The files sit **outside the project on purpose**: they can contain prompts and paths, so they must never be committed by accident.
+
+Both `.md` files start with a marker line naming the session that wrote them:
+
+```
+<!-- context-guard session: 4f507ebc-6fe3-4f48-9885-3b1ce05fbb3b -->
+```
+
+### Who writes what
+
+- **`handoff.md`**: when the prompt hook crosses the top threshold, its note to Claude includes the exact path and the marker line. Claude answers your message, writes the file, and tells you it's saved. The skill does the same when you say "handoff" at any time.
+- **`snapshot.md`**: a hook can't call the model, so the `PreCompact` hook builds a plain record from the transcript tail (up to 8 MB):
+  - your last 8 real requests. Tool results, skill text (`isMeta`), slash commands and subagent messages are skipped.
+  - files changed by `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, ordered by last change and shown relative to the project.
+  - Claude's last reply, clipped to 1,500 characters.
+
+### When a new chat starts
+
+The `SessionStart` hook offers a file only when **all** of these hold:
+
+1. The session started fresh (`source` is `startup` or `clear`), not resumed or just compacted.
+2. A handoff or snapshot exists for this project. The newer of the two wins.
+3. It's under 72 hours old (`CONTEXT_GUARD_HANDOFF_MAX_AGE_HOURS`).
+4. Its marker names a **different** session.
+5. That exact file version hasn't been offered before (checked against `offered.json`). A newer handoff is offered again.
+
+The hook then shows you a line with the goal, which is the handoff's `## Goal`, or for a snapshot the last request with some substance. It also gives Claude a note: mention the handoff in one line, ask whether to continue, and if you say yes, read the file. For a snapshot, Claude checks the details with you first.
+
+Set `CONTEXT_GUARD_HANDOFF=0` to turn all of this off and keep only the warnings.
+
 ## Safety guarantees
 
 These are deliberate, and pull requests must keep them:
 
 - **Never blocks your prompt.** Every error is caught and the script still exits 0. A broken install degrades to silence.
-- **Read-only, apart from one tiny state file** in the OS temp folder.
+- **Writes only its own files:** a tiny state file in the OS temp folder, and handoffs and snapshots under `~/.claude/context-guard-data/`. It never touches your project or your settings.
 - **No network access.** It uses only Node's built-in `fs`, `os` and `path`.
 - **No dependencies**, so nothing to audit and no supply-chain risk.
 - **Bounded work:** it reads at most 4 MB per message, so it's fast even with huge transcripts.
@@ -194,6 +240,9 @@ These are deliberate, and pull requests must keep them:
 | Warn once per level | People ignore warnings that repeat | Warning on every message |
 | Tell Claude too | You can't miss it, and Claude offers the handoff | Showing it only in the interface |
 | Don't auto-start a new chat | It's your decision, and the hook can't do it safely anyway | Forcing a `/clear` |
+| Handoffs outside the project | They may contain prompts, so they must never land in git | `.claude/handoff.md` in the repo |
+| Claude writes the handoff, the hook only snapshots | Only the model can summarize well, and hooks can't call it | Summarizing in the hook |
+| Offer each handoff once, for 72 h | An offer that repeats or is stale is noise | Offering on every new chat |
 | Node.js, single file | Most Claude Code users have Node, and it works the same on Windows, macOS and Linux | Bash (breaks on Windows), Python (often missing on Windows) |
 | GPL-3.0 | Improvements stay open for everyone | MIT (allows closed forks) |
 
@@ -209,6 +258,7 @@ The suite runs the real script as a separate process, with fake transcripts and 
 - warning only once per level, and re-arming after a compact
 - window detection: per-model, dated IDs, longest key, project overrides, `"auto"`, broken JSON, env override
 - ignoring subagent (sidechain) entries
+- carry-over: the handoff note at 90%, snapshot contents and filtering, offering once, same-session, stale and resume cases, choosing the newer file, and the CLI modes
 - bad input never failing (garbage stdin, missing transcript)
 
 CI runs it on Windows, macOS and Linux with Node 18, 20 and 22.

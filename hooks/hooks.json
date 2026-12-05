@@ -1,12 +1,34 @@
 {
-  "description": "Warn the user before the context window fills up",
+  "description": "Warn before the context window fills up, save a handoff, and offer it in the next chat",
   "hooks": {
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/context-guard.js\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/context-guard.js\" --hook prompt",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/context-guard.js\" --hook pre-compact",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/context-guard.js\" --hook session-start",
             "timeout": 10
           }
         ]

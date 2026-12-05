@@ -13,8 +13,15 @@
 
 ```
 ⚠ context-guard: Context 91% full (910k/1000k tokens). Start a NEW chat now: answers this deep
-into a long session get less reliable, and auto-compact will soon drop detail. Ask Claude for a
-handoff summary first, then paste it into the new chat.
+into a long session get less reliable, and auto-compact will soon drop detail. Claude is saving
+a handoff; your next chat in this project will offer to continue from it.
+```
+
+…then, in your next chat:
+
+```
+📋 context-guard: found a handoff from your last session here (5 min ago): "Ship the billing
+page with Stripe checkout". Say "continue" to pick up where you left off.
 ```
 
 ---
@@ -64,9 +71,11 @@ context-guard does exactly that and nothing more.
 | 📏 **Measures exactly** | Reads the real token count from Claude Code's session log. No estimating. |
 | 🔔 **Warns at 60 / 80 / 90%** | Once per level, so it never repeats itself. It re-arms after `/compact` or `/clear`. |
 | 🧠 **Knows your window size** | Reads your Claude Code `autoCompactWindow` setting (per model), so 200k and 1M setups both work. |
-| 💬 **Claude reminds you too** | At each warning, Claude adds a one-line reminder at the end of its reply and offers a handoff. |
-| 📝 **Handoff summaries** | The bundled skill writes a structured summary to paste into the new chat. |
-| 🪶 **Tiny and safe** | One Node.js file and no dependencies. It makes no network calls and only reads files. It never blocks your prompt. |
+| 💬 **Claude reminds you too** | At each warning, Claude adds a one-line reminder at the end of its reply. |
+| 📝 **Saves a handoff for you** | At 90%, or when you say "handoff", Claude writes a structured summary (goal, what's done, next steps) to a file. |
+| 🔁 **Your next chat picks it up** | Open a new chat in the same project and context-guard offers to continue from that handoff. No copy and paste. |
+| 🛟 **Safety net before compaction** | Just before auto-compact, it saves a snapshot of your recent requests, changed files and Claude's last reply, so detail survives even if you ignored every warning. |
+| 🪶 **Tiny and safe** | One Node.js file and no dependencies. It makes no network calls and never blocks your prompt. Handoffs stay in your Claude config folder, never in your repo. |
 
 ## Install
 
@@ -95,14 +104,21 @@ Then start a new session. Hooks load when a session starts.
    cp ~/.claude/context-guard/skills/context-guard/SKILL.md ~/.claude/skills/context-guard/
    cp ~/.claude/context-guard/scripts/context-guard.js   ~/.claude/skills/context-guard/
    ```
-3. Add the hook to `~/.claude/settings.json`, merging it with any `hooks` you already have:
+3. Add the three hooks to `~/.claude/settings.json`, merging them with any `hooks` you already have:
    ```json
    {
      "hooks": {
        "UserPromptSubmit": [
-         { "hooks": [ { "type": "command",
-                        "command": "node \"/home/you/.claude/context-guard/scripts/context-guard.js\"",
-                        "timeout": 10 } ] }
+         { "hooks": [ { "type": "command", "timeout": 10,
+           "command": "node \"/home/you/.claude/context-guard/scripts/context-guard.js\" --hook prompt" } ] }
+       ],
+       "PreCompact": [
+         { "hooks": [ { "type": "command", "timeout": 15,
+           "command": "node \"/home/you/.claude/context-guard/scripts/context-guard.js\" --hook pre-compact" } ] }
+       ],
+       "SessionStart": [
+         { "hooks": [ { "type": "command", "timeout": 10,
+           "command": "node \"/home/you/.claude/context-guard/scripts/context-guard.js\" --hook session-start" } ] }
        ]
      }
    }
@@ -123,6 +139,7 @@ Context: 22% (221,733 / 1,000,000 tokens)
 Model:   claude-opus-5-5
 Window:  1,000,000 tokens, from ~/.claude/settings.json (modelSettings.claude-opus-5-5)
 Status:  Healthy
+Handoff: none yet (would be saved to ~/.claude/context-guard-data/handoffs/<project>/handoff.md)
 ```
 
 To see a real warning straight away, temporarily set `CONTEXT_GUARD_THRESHOLDS` to `"1,2,3"` (see [Configuration](#configuration)) and send a message.
@@ -135,16 +152,18 @@ Once installed you don't need to do anything. Keep working, and:
 |---|---|
 | under 60% | Nothing. Keep going. |
 | **60%** | Gentle note: still fine, but a topic switch deserves a new chat. |
-| **80%** | Wrap up the current task and plan a new chat. |
-| **90%** | Start a new chat now, with a handoff summary first. |
+| **80%** | Wrap up the current task. Say *"handoff"* whenever you're ready. |
+| **90%** | Claude saves a handoff automatically and tells you to start a new chat. |
 
 **Moving to a new chat:**
 
-1. In the old chat, ask: *"write a handoff"* (or *"context-guard handoff"*).
-2. Claude writes a short block covering the goal, what's done, the current state, next steps and key facts.
-3. Open a new chat and paste it as your first message.
+1. A handoff gets saved, either automatically at 90% or whenever you say *"handoff"*. It covers the goal, what's done and why, the current state, next steps and key facts.
+2. Open a new chat **in the same project folder**.
+3. context-guard shows: *"found a handoff from your last session here… Say "continue""*. Say **continue** and Claude picks up from the next steps.
 
-You can also ask at any time: *"how full is my context?"*
+Each handoff is offered once, in the first new chat after it's saved, and only for 72 hours. If auto-compact happens first, the automatic snapshot is offered instead. That's a plain record of your recent requests, the files changed and Claude's last reply, so Claude checks it with you before relying on it.
+
+You can also ask at any time: *"how full is my context?"*, or *"continue from last session"*.
 
 ## Configuration
 
@@ -158,7 +177,10 @@ All settings are optional. Set them in the `env` block of `~/.claude/settings.js
 |---|---|---|
 | `CONTEXT_GUARD_THRESHOLDS` | `60,80,90` | Percentages to warn at. The last one is the "start a new chat now" level. |
 | `CONTEXT_GUARD_WINDOW` | auto-detected | Forces a window size in tokens. Normally you don't need it (see below). |
-| `CONTEXT_GUARD_DISABLE` | unset | Set it to `1` to turn the hook off without uninstalling. |
+| `CONTEXT_GUARD_DISABLE` | unset | Set it to `1` to turn every hook off without uninstalling. |
+| `CONTEXT_GUARD_HANDOFF` | on | Set it to `0` to keep only the warnings: no handoff file, no snapshot, no offer in new chats. |
+| `CONTEXT_GUARD_HANDOFF_MAX_AGE_HOURS` | `72` | How old a handoff can be and still be offered in a new chat. |
+| `CONTEXT_GUARD_DATA_DIR` | `~/.claude/context-guard-data` | Where handoffs and snapshots are kept. |
 
 **How the window size is chosen (first match wins):**
 1. `CONTEXT_GUARD_WINDOW`, if set.
@@ -177,8 +199,14 @@ All settings are optional. Set them in the `env` block of `~/.claude/settings.js
                                                    │ 3. window size from env / your settings / default
                                                    │ 4. percent ≥ a new threshold?  no → exit silently
                                                    │ 5. yes → print a warning (to you) + a note (to Claude)
-      ▼                                            ▼
+      ▼                                            │    at 90% the note asks Claude to save handoff.md
  your message is sent        ◄──── never blocked, even if the script fails
+
+ auto-compact about to run ──► PreCompact hook ──► save snapshot.md (requests, files, last reply)
+
+ you open a new chat ───────► SessionStart hook ──► newest handoff/snapshot for this project,
+                                                    < 72 h old, from another session, not yet offered?
+                                                    → "found a handoff… say continue"
 ```
 
 The full walkthrough, including the transcript format, the design decisions and what we deliberately didn't do, is in **[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md)**.
@@ -195,13 +223,19 @@ Auto-compact is the safety net at the very end, and it works by throwing away de
 No. It reads only the last few MB of the log, and runs in milliseconds.
 
 **Does it send my data anywhere?**
-No. It makes no network calls. It reads your local transcript and settings, and writes one tiny state file (`claude-context-guard-<session>.json`) to your temp folder so it remembers which warnings it already gave.
+No. It makes no network calls. It reads your local transcript and settings. It writes a tiny state file to your temp folder (to remember which warnings it gave), and handoffs and snapshots to `~/.claude/context-guard-data/`. That's the same folder tree where Claude Code already keeps your transcripts.
+
+**Will a handoff end up in my git repo?**
+No. Handoffs are stored outside your project folder, so they can't be committed by accident. They can contain your prompts and file paths, which is why they're kept out of repos.
+
+**I don't want the automatic handoff.**
+Set `CONTEXT_GUARD_HANDOFF=0`. You'll still get the warnings, and you can still ask for a handoff by hand.
 
 **Does it work in claude.ai (web chat)?**
 No. It relies on Claude Code hooks, which claude.ai doesn't have.
 
 **Can it start the new chat for me?**
-No, deliberately. Moving to a new chat is your decision. The tool's job is to tell you at the right time and make the move easy.
+No, deliberately. Moving to a new chat is your decision. The tool's job is to tell you at the right time and make the move painless.
 
 ## Limitations
 
