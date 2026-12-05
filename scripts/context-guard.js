@@ -19,6 +19,9 @@
  * CLI modes:
  *   --report              Current usage for the newest session in the cwd, plus handoff status.
  *   --handoff-path        Print where the handoff for the cwd lives (creating its folder).
+ *   --breakdown           Where the newest session's tokens go: starting context by source
+ *                         (tools, connectors, plugins' skills and agents, hooks), tool output,
+ *                         hook-blocked calls, and tips. --transcript <file> picks a session.
  *
  * Config (environment variables, all optional):
  *   CONTEXT_GUARD_WINDOW            window size in tokens. Default: Claude Code's own
@@ -250,7 +253,8 @@ function message(pct, used, size, level, levels) {
     return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Wrap up the current task and plan to start a new chat soon. ` +
       (carry ? 'Say "handoff" to save one your next chat can pick up.' : 'Ask Claude for a handoff summary to carry over.');
   }
-  return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Still fine, but if you're switching topics, a new chat will give sharper answers.`;
+  return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Still fine, but if you're switching topics, a new chat will give sharper answers. ` +
+    'Say "what\'s using my tokens" to see why.';
 }
 
 function handoffInstruction(input) {
@@ -510,6 +514,406 @@ function runReport() {
     : `none yet (would be saved to ${handoffPaths(cwd).handoff})`}`);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Breakdown: where this chat's tokens go
+
+const BREAKDOWN_WHOLE_BYTES = 64 * 1024 * 1024;
+const BREAKDOWN_PART_BYTES = 16 * 1024 * 1024;
+const CHARS_PER_TOKEN = 3.5; // rough average for this mix of prose, code and JSON schemas
+const IMAGE_TOKENS = 1600;   // a typical screenshot
+
+const toTok = chars => Math.round(chars / CHARS_PER_TOKEN);
+const kTok = t => t >= 1e6 ? `${(t / 1e6).toFixed(1)}M` : t >= 1000 ? `${(t / 1000).toFixed(1)}k` : String(Math.round(t));
+
+function readHeadEntries(file, bytes) {
+  const fd = fs.openSync(file, 'r');
+  let text;
+  try {
+    const buf = Buffer.alloc(Math.min(bytes, fs.fstatSync(fd).size));
+    fs.readSync(fd, buf, 0, buf.length, 0);
+    text = buf.toString('utf8');
+  } finally { fs.closeSync(fd); }
+  const out = [];
+  for (const line of text.split('\n')) {
+    const t = line.trim();
+    if (!t || t[0] !== '{') continue;
+    try { out.push(JSON.parse(t)); } catch { /* cut line */ }
+  }
+  return out;
+}
+
+/** The whole transcript, or for a huge one its start (the listings) and end (the latest usage). */
+function readAllEntries(file) {
+  const size = fs.statSync(file).size;
+  if (size <= BREAKDOWN_WHOLE_BYTES) return readEntries(file, size);
+  return [...readHeadEntries(file, BREAKDOWN_PART_BYTES), ...readEntries(file, BREAKDOWN_PART_BYTES)];
+}
+
+/** One record per Claude call: a call often spans several transcript lines with the same usage. */
+function apiCalls(entries) {
+  const calls = [];
+  const seen = new Set();
+  entries.forEach((e, idx) => {
+    if (e.type !== 'assistant' || e.isSidechain) return;
+    const tokens = usageTokens(e);
+    if (!tokens) return;
+    const key = (e.message && e.message.id) || e.requestId || e.uuid || `#${idx}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const u = e.message.usage;
+    calls.push({ idx, tokens, cacheRead: u.cache_read_input_tokens || 0, model: e.message.model || 'unknown' });
+  });
+  return calls;
+}
+
+/** Characters of text in a tool result, with images counted as a typical screenshot. */
+function resultChars(content) {
+  if (typeof content === 'string') return content.length;
+  if (!Array.isArray(content)) return JSON.stringify(content || '').length;
+  let n = 0;
+  for (const p of content) {
+    if (!p) continue;
+    if (p.type === 'image') n += IMAGE_TOKENS * CHARS_PER_TOKEN;
+    else if (typeof p.text === 'string') n += p.text.length;
+    else n += JSON.stringify(p).length;
+  }
+  return n;
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(p => (p && typeof p.text === 'string' ? p.text : '')).join(' ');
+  return '';
+}
+
+function toolLabel(use, cwd) {
+  const i = use.input || {};
+  const target = i.file_path || i.notebook_path || i.path || i.command || i.pattern || i.url || i.description || i.query || '';
+  const shown = (i.file_path || i.notebook_path) ? displayPath(target, cwd) : String(target).split('\n')[0];
+  return shown ? `${use.name} ${clip(shown, 60)}` : use.name;
+}
+
+/** "mcp__server__tool" → "server"; anything else is one of Claude Code's own tools. */
+function toolSource(name) {
+  const m = /^mcp__(.+?)__/.exec(String(name));
+  return m ? m[1] : 'built-in';
+}
+
+/** "plugin:skill" → "plugin"; unprefixed names are your own, the project's or built in. */
+function namePrefix(line) {
+  const name = line.replace(/^-\s*/, '').split(/:\s/)[0];
+  return name.includes(':') ? name.split(':')[0] : '(your own / built-in)';
+}
+
+function addTo(map, key, chars, count = 1) {
+  const g = map.get(key) || { chars: 0, count: 0 };
+  g.chars += chars;
+  g.count += count;
+  map.set(key, g);
+}
+
+function topGroups(map, n = 4) {
+  return [...map.entries()].sort((a, b) => b[1].chars - a[1].chars).slice(0, n);
+}
+
+/**
+ * What a transcript says about where the tokens went. Claude Code records the skill, agent and
+ * MCP listings, hook context and (in recent versions) the system prompt and tool definitions it
+ * sends; everything is read from there, nothing is guessed from disk. Sizes are estimates.
+ */
+function analyze(entries, cwd) {
+  const calls = apiCalls(entries);
+  const att = type => entries.filter(e => e.attachment && e.attachment.type === type).map(e => e.attachment);
+  const start = [];
+  const listGroups = {};
+
+  // Starting context, from what Claude Code recorded sending.
+  const snap = att('prompt_snapshot').filter(s => s.tools).pop() || att('prompt_snapshot').pop();
+  if (snap && Array.isArray(snap.systemPrompt)) {
+    const chars = snap.systemPrompt.reduce((n, b) => n + (typeof b === 'string' ? b.length : textOf([b]).length), 0);
+    start.push({ key: 'system', label: 'Claude Code system prompt', chars });
+  }
+  if (snap && snap.tools) {
+    const tools = Array.isArray(snap.tools) ? snap.tools : Object.values(snap.tools);
+    const bySource = new Map();
+    let chars = 0;
+    for (const t of tools) {
+      const c = JSON.stringify(t).length;
+      chars += c;
+      addTo(bySource, toolSource(t && t.name), c);
+    }
+    start.push({ key: 'tools', label: `Tool definitions (${tools.length} tools)`, chars });
+    listGroups.tools = bySource;
+  }
+  const skills = att('skill_listing').filter(s => typeof s.content === 'string');
+  if (skills.length) {
+    const lines = skills[0].content.split('\n').filter(l => l.startsWith('- '));
+    const g = new Map();
+    for (const l of lines) addTo(g, namePrefix(l), l.length + 1);
+    start.push({ key: 'skills', label: `Skill list (${skills[0].skillCount || lines.length} skills)`, chars: skills[0].content.length });
+    listGroups.skills = g;
+  }
+  const agentLines = att('agent_listing_delta').flatMap(a => (Array.isArray(a.addedLines) ? a.addedLines : []));
+  if (agentLines.length) {
+    const g = new Map();
+    let chars = 0;
+    for (const l of agentLines) { chars += String(l).length + 1; addTo(g, namePrefix(String(l)), String(l).length + 1); }
+    start.push({ key: 'agents', label: `Agent list (${agentLines.length} agents)`, chars });
+    listGroups.agents = g;
+  }
+  const mcp = new Map();
+  const instructions = new Map();
+  for (const a of att('mcp_instructions_delta')) {
+    (a.addedNames || []).forEach((name, i) => {
+      const block = String((a.addedBlocks || [])[i] || '');
+      addTo(mcp, name, block.length);
+      instructions.set(name, block);
+    });
+  }
+  if (mcp.size) {
+    start.push({ key: 'mcp', label: `MCP server instructions (${mcp.size} servers)`,
+      chars: [...mcp.values()].reduce((n, g) => n + g.chars, 0) });
+    listGroups.mcp = mcp;
+  }
+  const deferred = new Map();
+  for (const a of att('deferred_tools_delta')) {
+    const names = a.addedNames || [];
+    names.forEach((name, i) => {
+      const line = Array.isArray(a.addedLines) && a.addedLines[i] != null ? String(a.addedLines[i]) : String(name);
+      addTo(deferred, toolSource(name), line.length + 1);
+    });
+  }
+  if (deferred.size) {
+    const n = [...deferred.values()].reduce((s, g) => s + g.count, 0);
+    start.push({ key: 'deferred', label: `Names of tools loaded on demand (${n})`,
+      chars: [...deferred.values()].reduce((s, g) => s + g.chars, 0) });
+    listGroups.deferred = deferred;
+  }
+  const allToolNames = [
+    ...(snap && snap.tools ? (Array.isArray(snap.tools) ? snap.tools : Object.values(snap.tools)).map(x => x && x.name) : []),
+    ...att('deferred_tools_delta').flatMap(x => x.addedNames || []),
+  ];
+  const names = connectorNames(allToolNames, instructions);
+  const hookCtx = new Map();
+  for (const a of att('hook_additional_context')) addTo(hookCtx, a.hookName || a.hookEvent || 'hook', textOf(a.content).length || String(a.content || '').length);
+  if (hookCtx.size) {
+    start.push({ key: 'hooks', label: 'Text added by hooks', chars: [...hookCtx.values()].reduce((n, g) => n + g.chars, 0) });
+    listGroups.hooks = hookCtx;
+  }
+
+  // Growth during the chat: tool results, and calls that hooks blocked.
+  const uses = new Map();
+  const byTool = new Map();
+  const items = [];
+  const blocked = [];
+  entries.forEach((e, idx) => {
+    const c = e.message && e.message.content;
+    if (!Array.isArray(c) || e.isSidechain) return;
+    if (e.type === 'assistant') for (const p of c) if (p && p.type === 'tool_use') uses.set(p.id, p);
+    if (e.type !== 'user') return;
+    for (const p of c) {
+      if (!p || p.type !== 'tool_result') continue;
+      const use = uses.get(p.tool_use_id) || { name: 'unknown tool', input: {} };
+      const chars = resultChars(p.content);
+      addTo(byTool, use.name, chars);
+      items.push({ label: toolLabel(use, cwd), chars });
+      if (p.is_error && /hook (error|blocked)|blocked by (a |the )?hook/i.test(textOf(p.content))) {
+        const next = calls.find(k => k.idx > idx);
+        blocked.push({ label: toolLabel(use, cwd), resent: next ? next.tokens : 0 });
+      }
+    }
+  });
+
+  return {
+    calls,
+    first: calls[0] || null,
+    last: calls[calls.length - 1] || null,
+    totalSent: calls.reduce((n, k) => n + k.tokens, 0),
+    cacheRead: calls.reduce((n, k) => n + k.cacheRead, 0),
+    start, listGroups, byTool, names,
+    items: items.sort((a, b) => b.chars - a.chars),
+    blocked,
+  };
+}
+
+/** Subagents run in their own context; their transcripts sit beside the main one. */
+function subagentUsage(transcriptPath) {
+  const dir = path.join(path.dirname(transcriptPath), path.basename(transcriptPath, '.jsonl'), 'subagents');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')); } catch { return null; }
+  let sent = 0;
+  let count = 0;
+  for (const f of files) {
+    try {
+      const calls = apiCalls(readAllEntries(path.join(dir, f)).map(e => ({ ...e, isSidechain: false })));
+      if (calls.length) { count++; sent += calls.reduce((n, k) => n + k.tokens, 0); }
+    } catch { /* unreadable */ }
+  }
+  return count ? { count, sent } : null;
+}
+
+const isConnectorId = name => /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(name);
+
+/**
+ * Connectors added in claude.ai are named by an ID. Guess a readable name from their tools
+ * ("notion-search", "notion-fetch" → notion) or their instructions ("Claude Docs: …").
+ */
+function connectorNames(toolNames, instructions) {
+  const byServer = new Map();
+  for (const n of toolNames) {
+    const m = /^mcp__(.+?)__(.+)$/.exec(String(n));
+    if (!m || !isConnectorId(m[1])) continue;
+    if (!byServer.has(m[1])) byServer.set(m[1], []);
+    byServer.get(m[1]).push(m[2]);
+  }
+  const names = new Map();
+  for (const [id, tools] of byServer) {
+    const first = tools[0].split(/[-_]/)[0];
+    if (tools.length >= 3 && first.length >= 3 && tools.every(x => x.split(/[-_]/)[0] === first)) names.set(id, first);
+  }
+  for (const [id, text] of instructions) {
+    if (names.has(id) || !isConnectorId(id)) continue;
+    const m = /^([A-Z][\w .]{1,24}?):\s/.exec(String(text).replace(/^##[^\n]*\n/, ''));
+    if (m && m[1].split(' ').length <= 3) names.set(id, m[1]);
+  }
+  return names;
+}
+
+function shortName(name, names) {
+  if (!isConnectorId(name)) return name;
+  const known = names && names.get(name);
+  return known ? `${known} (connector)` : `connector ${name.slice(0, 8)}`;
+}
+
+function groupLine(map, unit, names) {
+  return topGroups(map).map(([k, g]) => `${shortName(k, names)} ${kTok(toTok(g.chars))}` +
+    (unit && g.count > 1 ? ` (${g.count} ${unit})` : '')).join(' · ');
+}
+
+function tips(a, size) {
+  const out = [];
+  const startTok = a.first ? a.first.tokens : 0;
+  const pctStart = startTok / size;
+  if (startTok && a.calls.length > 1) {
+    out.push(`Every Claude call re-sends the whole context. This chat started at ${kTok(startTok)} before any work, ` +
+      `so ${a.calls.length} calls re-sent about ${kTok(startTok * a.calls.length)} of setup alone. ` +
+      'One chat per task, and fewer back-and-forth steps, keep this down.');
+  }
+  const tools = a.listGroups.tools;
+  if (tools) {
+    const connectors = topGroups(tools, 10).filter(([k]) => k !== 'built-in');
+    const big = connectors.filter(([, g]) => toTok(g.chars) >= 3000).slice(0, 3);
+    if (big.length) {
+      out.push(`Connectors and MCP servers put their tools in every chat: ${big.map(([k, g]) => `${shortName(k, a.names)} ≈${kTok(toTok(g.chars))}`).join(', ')}. ` +
+        'Turn off the ones this project does not use.');
+    }
+  }
+  const plugins = new Map();
+  for (const key of ['skills', 'agents']) {
+    for (const [k, g] of (a.listGroups[key] || new Map())) {
+      if (k.startsWith('(')) continue;
+      addTo(plugins, k, g.chars, g.count);
+    }
+  }
+  const heavy = topGroups(plugins, 3).filter(([, g]) => g.count >= 40 || toTok(g.chars) >= 3000);
+  if (heavy.length) {
+    out.push(`Big plugins: ${heavy.map(([k, g]) => `${k} lists ${g.count} skills and agents (≈${kTok(toTok(g.chars))})`).join('; ')}. ` +
+      'Disable a plugin in projects that do not need it.');
+  }
+  if (a.blocked.length >= 2) {
+    const wasted = a.blocked.reduce((n, b) => n + b.resent, 0);
+    out.push(`Hooks blocked ${a.blocked.length} tool calls, and each retry re-sent the whole context (≈${kTok(wasted)} in all). ` +
+      'If a hook keeps blocking routine steps, loosen or turn off that hook.');
+  }
+  const huge = a.items.filter(i => toTok(i.chars) >= 8000).slice(0, 2);
+  if (huge.length) {
+    out.push(`Large tool output stays in context for the rest of the chat: ${huge.map(i => `${i.label} ≈${kTok(toTok(i.chars))}`).join('; ')}. ` +
+      'Ask for the part you need (a line range, a filtered command) instead of the whole thing.');
+  }
+  if (pctStart >= 0.3) {
+    out.push(`The starting context alone is ${Math.round(pctStart * 100)}% of the window, so long chats fill up fast here.`);
+  }
+  return out;
+}
+
+function formatBreakdown(a, transcriptPath, cwd) {
+  const lines = [];
+  if (!a.first) return 'No Claude replies in this transcript yet, so there is nothing to measure.';
+  const { size } = windowSize(a.last.tokens, a.last.model, cwd);
+  const pct = t => `${Math.round((t / size) * 100)}%`;
+  lines.push(`Where this chat's tokens go  (${path.basename(transcriptPath, '.jsonl')}, ${a.last.model})`, '');
+  lines.push(`Context at the first reply:  ${kTok(a.first.tokens).padStart(7)}  (${pct(a.first.tokens)} of ${kTok(size)})`);
+  lines.push(`Context now:                 ${kTok(a.last.tokens).padStart(7)}  (${pct(a.last.tokens)})`);
+  lines.push(`Claude calls so far:         ${String(a.calls.length).padStart(7)}`);
+  lines.push(`Tokens sent in total:        ${kTok(a.totalSent).padStart(7)}  (${Math.round((a.cacheRead / Math.max(a.totalSent, 1)) * 100)}% re-read from cache)`);
+  const sub = subagentUsage(transcriptPath);
+  if (sub) lines.push(`Subagents:                   ${kTok(sub.sent).padStart(7)}  sent by ${sub.count} subagent${sub.count > 1 ? 's' : ''}, in their own context`);
+  lines.push('');
+
+  if (a.start.length) {
+    lines.push('What the chat starts with (≈ estimates):');
+    const detail = { tools: ['tools'], skills: ['skills'], agents: ['agents'], mcp: [], deferred: ['tools'], hooks: [] };
+    let sum = 0;
+    for (const s of a.start.sort((x, y) => y.chars - x.chars)) {
+      const t = toTok(s.chars);
+      sum += t;
+      const g = a.listGroups[s.key];
+      const extra = g && s.key in detail ? `  ${groupLine(g, detail[s.key][0], a.names)}` : '';
+      lines.push(`  ${s.label.padEnd(40)} ≈${kTok(t).padStart(6)}${extra}`);
+    }
+    const other = a.first.tokens - sum;
+    if (other > 0) lines.push(`  ${'Your first message, memory files, other'.padEnd(40)} ≈${kTok(other).padStart(6)}`);
+  } else {
+    lines.push(`What the chat starts with: ${kTok(a.first.tokens)}. This Claude Code version does not record what is in it.`);
+  }
+  lines.push('');
+
+  const grew = a.last.tokens - a.first.tokens;
+  if (a.items.length) {
+    const toolTok = a.items.reduce((n, i) => n + toTok(i.chars), 0);
+    lines.push(`Added during the chat: ${kTok(Math.max(grew, 0))}, of which tool output ≈${kTok(toolTok)}`);
+    lines.push(`  By tool: ${groupLine(a.byTool, 'calls')}`);
+    lines.push('  Biggest single outputs:');
+    for (const i of a.items.slice(0, 5)) lines.push(`    ≈${kTok(toTok(i.chars)).padStart(6)}  ${i.label}`);
+    lines.push('  The rest is your messages and Claude\'s replies.');
+  } else if (grew > 0) {
+    lines.push(`Added during the chat: ${kTok(grew)}, all messages (no tool output).`);
+  }
+  if (a.blocked.length) {
+    lines.push('', `Tool calls blocked by hooks: ${a.blocked.length} (each retry re-sent ≈${kTok(Math.round(a.blocked.reduce((n, b) => n + b.resent, 0) / a.blocked.length))})`);
+  }
+
+  const t = tips(a, size);
+  if (t.length) {
+    lines.push('', 'How to use fewer tokens:');
+    t.forEach((tip, i) => lines.push(`  ${i + 1}. ${tip}`));
+  }
+  lines.push('', 'Sizes are estimates (about 3.5 characters per token), from what Claude Code recorded in this chat\'s transcript.');
+  return lines.join('\n');
+}
+
+/** The newest transcript for the cwd, or the one named with --transcript. */
+function pickTranscript(cwd) {
+  const i = process.argv.indexOf('--transcript');
+  if (i !== -1 && process.argv[i + 1]) return process.argv[i + 1];
+  const dir = projectDirFor(cwd);
+  try {
+    return fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'))
+      .map(f => ({ f: path.join(dir, f), t: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t)[0].f;
+  } catch { return null; }
+}
+
+function runBreakdown() {
+  const cwd = process.cwd();
+  const file = pickTranscript(cwd);
+  if (!file || !fs.existsSync(file)) {
+    console.log(`No session transcript found for ${cwd} (looked in ${projectDirFor(cwd)}).`);
+    return;
+  }
+  console.log(formatBreakdown(analyze(readAllEntries(file), cwd), file, cwd));
+}
+
 function runHandoffPath() {
   const p = handoffPaths(process.cwd());
   fs.mkdirSync(p.dir, { recursive: true });
@@ -533,7 +937,9 @@ function hookArg() {
   return i !== -1 ? process.argv[i + 1] : null;
 }
 
-if (process.argv.includes('--report')) {
+if (process.argv.includes('--breakdown')) {
+  runBreakdown();
+} else if (process.argv.includes('--report')) {
   runReport();
 } else if (process.argv.includes('--handoff-path')) {
   runHandoffPath();

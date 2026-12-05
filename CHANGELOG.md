@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-06
+
+### Added
+- **"What's using my tokens?"** A new `--breakdown` report, also available through the skill, shows:
+  - the context at the first reply and now, the number of Claude calls, and the total tokens sent, including the share re-read from cache
+  - what the chat starts with: tool definitions by connector or MCP server, the system prompt, the skill and agent lists by plugin, MCP instructions, tools loaded on demand, and text added by hooks
+  - the biggest tool outputs, tool calls blocked by hooks and what their retries cost, and subagents' totals
+  - plain tips: re-sent setup, heavy connectors, big plugins, blocking hooks, large file reads
+- Connectors that claude.ai names by ID are shown with a readable name (for example "notion (connector)").
+- The 60% warning now mentions you can ask "what's using my tokens".
+- The test suite now has 57 tests.
+
 ## [1.1.1] - 2026-12-06
 
 ### Fixed

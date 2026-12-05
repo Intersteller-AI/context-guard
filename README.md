@@ -74,6 +74,7 @@ context-guard does exactly that and nothing more.
 | 💬 **Claude reminds you too** | At each warning, Claude adds a one-line reminder at the end of its reply. |
 | 📝 **Saves a handoff for you** | At 90%, or when you say "handoff", Claude writes a structured summary (goal, what's done, next steps) to a file. |
 | 🔁 **Your next chat picks it up** | Open a new chat in the same project and context-guard offers to continue from that handoff. No copy and paste. |
+| 🔍 **Shows what's using your tokens** | Ask *"what's using my tokens?"* to see what your chat starts with (tools, each connector, each plugin's skills and agents, hooks), the biggest file reads, calls your hooks blocked, and what to turn off. |
 | 🛟 **Safety net before compaction** | Just before auto-compact, it saves a snapshot of your recent requests, changed files and Claude's last reply, so detail survives even if you ignored every warning. |
 | 🪶 **Tiny and safe** | One Node.js file and no dependencies. It makes no network calls and never blocks your prompt. Handoffs stay in your Claude config folder, never in your repo. |
 
@@ -165,6 +166,32 @@ Each handoff is offered once, in the first new chat after it's saved, and only f
 
 You can also ask at any time: *"how full is my context?"*, or *"continue from last session"*.
 
+**Finding out what's using your tokens:**
+
+Ask *"what's using my tokens?"* (or run `node <path>/scripts/context-guard.js --breakdown`). You get something like this, from a real chat:
+
+```
+Context at the first reply:    87.1k  (9% of 1.0M)
+Claude calls so far:              47
+Tokens sent in total:           5.8M  (95% re-read from cache)
+
+What the chat starts with (≈ estimates):
+  Tool definitions (56 tools)              ≈ 46.4k  built-in 23.4k · Claude_Browser 9.3k · claude-artifacts 7.7k
+  Claude Code system prompt                ≈  9.0k
+  Skill list (475 skills)                  ≈  8.6k  ecc 3.2k (398 skills) · anthropic-skills 691 (15 skills)
+  Agent list (78 agents)                   ≈  6.9k  ecc 5.5k (71 agents)
+  Names of tools loaded on demand (296)    ≈  3.9k  notion (connector) 1.5k (78 tools)
+
+Tool calls blocked by hooks: 8 (each retry re-sent ≈116.0k)
+
+How to use fewer tokens:
+  1. Every Claude call re-sends the whole context. This chat started at 87.1k before any work,
+     so 47 calls re-sent about 4.1M of setup alone. One chat per task keeps this down.
+  2. Connectors and MCP servers put their tools in every chat: Claude_Browser ≈9.3k, ...
+```
+
+The point most people miss: **every Claude call re-sends the whole context**, so what your chat *starts* with is paid for on every single step. Connectors you don't use, big plugins and hooks that block and retry cost far more than they look.
+
 ## Configuration
 
 All settings are optional. Set them in the `env` block of `~/.claude/settings.json`:
@@ -241,6 +268,7 @@ No, deliberately. Moving to a new chat is your decision. The tool's job is to te
 
 - The count comes from Claude's **previous** reply, so the message you're about to send isn't counted yet. A very large paste can skip past a threshold in one step.
 - Percentages are relative to the **auto-compact window**, which is the budget that matters in practice. That window can be slightly smaller than the model's raw context limit.
+- The token breakdown's per-source sizes are **estimates** (about 3.5 characters per token) from what Claude Code records in the transcript. The totals (context at each reply, tokens sent) are exact. Older Claude Code versions don't record the listings, and then you get only the totals.
 - It works with the standard Claude Code transcript format. If Claude Code changes that format, context-guard stays silent instead of guessing. Please [open an issue](../../issues) if that happens.
 
 ## Contributing

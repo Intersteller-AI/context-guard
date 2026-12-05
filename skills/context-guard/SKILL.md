@@ -1,6 +1,6 @@
 ---
 name: context-guard
-description: Check how full the current chat's context window is, save a handoff so a new chat can continue the work, or continue from a saved handoff. Use when the user asks "how full is my context", "should I start a new chat", "context check", "handoff" / "write a handoff" / "save a handoff", "continue" / "continue from last session" / "where did we leave off", or when a [context-guard] note says the context is filling up or that a handoff exists.
+description: Check how full the current chat's context window is, show what is using the tokens (tools, connectors, plugins, skills, hooks, files read), save a handoff so a new chat can continue the work, or continue from a saved handoff. Use when the user asks "how full is my context", "should I start a new chat", "context check", "what's using my tokens" / "why is this chat using so many tokens" / "token breakdown" / "which plugin uses the most tokens", "handoff" / "write a handoff" / "save a handoff", "continue" / "continue from last session" / "where did we leave off", or when a [context-guard] note says the context is filling up or that a handoff exists.
 ---
 
 # context-guard
@@ -23,7 +23,22 @@ Advise in two or three lines:
 - **80–90%**: finish the current task, save a handoff, then move to a new chat.
 - **90%+**: save a handoff and start a new chat now.
 
-## 2. Save a handoff ("handoff", or at 80%+)
+## 2. Explain where the tokens go ("what's using my tokens")
+
+```
+node "<script>" --breakdown
+```
+
+It reads this chat's transcript and prints: the context at the first reply and now, how many Claude calls were made, the total tokens sent, what the chat starts with (tool definitions by connector, system prompt, skill and agent lists by plugin, MCP instructions, hook text), the biggest tool outputs, tool calls blocked by hooks, and tips.
+
+Show the user the key lines, then explain in plain words, in this order:
+1. **The biggest cost**: usually the starting context times the number of calls, because every call re-sends everything.
+2. **The two or three biggest things they can change**, naming them (a connector, a plugin, a hook, a large file read) with the estimated tokens.
+3. **One concrete step for each** (turn off a connector in this project, disable a plugin, loosen a hook, read part of a file).
+
+Sizes are estimates. Don't change settings, plugins or connectors yourself. Suggest it and let the user decide.
+
+## 3. Save a handoff ("handoff", or at 80%+)
 
 1. Get the path: `node "<script>" --handoff-path`. It prints the file path and creates its folder. The file lives in the user's Claude config folder, never in the project, so it can't be committed by accident.
 2. Write that file, replacing any old one. The first line must be the session marker, then the sections:
@@ -47,7 +62,7 @@ Rules: under 40 lines; concrete file paths and commands over prose; record decis
 
 3. Tell the user in one line that it's saved, and that their next new chat in this project will offer to continue from it.
 
-## 3. Continue ("continue", or when a [context-guard] note says a handoff exists)
+## 4. Continue ("continue", or when a [context-guard] note says a handoff exists)
 
 1. If the note gave a file path, read it. Otherwise run `node "<script>" --report` and read the file listed under `Handoff:`.
 2. Summarize it in two or three lines: goal, where things stand, the next step.

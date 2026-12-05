@@ -220,6 +220,31 @@ The hook then shows you a line with the goal, which is the handoff's `## Goal`, 
 
 Set `CONTEXT_GUARD_HANDOFF=0` to turn all of this off and keep only the warnings.
 
+## Token breakdown (`--breakdown`)
+
+Added in v1.2. It answers "why is this chat using so many tokens?" from the transcript alone.
+
+**Exact numbers** come from the usage block of each Claude call: the context at the first reply (what the chat starts with), the context now, and the total sent. One call is often written as several transcript lines that repeat the same usage, so calls are counted once per `message.id`.
+
+**The split of the starting context** comes from records Claude Code writes into the transcript as `attachment` entries:
+
+| Record | What it gives |
+|---|---|
+| `prompt_snapshot` | The system prompt and every tool definition sent. Tools named `mcp__<server>__…` are grouped by server |
+| `skill_listing` | The skill list. `plugin:skill` names are grouped by plugin |
+| `agent_listing_delta` | The agent list, grouped the same way |
+| `mcp_instructions_delta` | Each MCP server's instructions |
+| `deferred_tools_delta` | Names of tools loaded on demand |
+| `hook_additional_context` | Text that hooks added (for example at session start) |
+
+These are Claude Code's internal records, not a documented format. Any that are missing are skipped, and with none at all the report shows only the totals. Sizes are characters ÷ 3.5, which is close enough to rank sources. Connectors added in claude.ai are named by an ID, so the report guesses a readable name from their tool names (`notion-search`, `notion-fetch` → notion) or the first words of their instructions.
+
+**During the chat** it sizes every tool result (images count as about 1,600 tokens) and labels it with the tool and its target (file path, command). A tool result that is an error mentioning a hook counts as a **blocked call**, and its cost is the context of the next call, because the retry re-sends everything.
+
+**Subagents** run in their own context. Their transcripts sit in `<session-id>/subagents/`, and their totals are shown separately.
+
+The tips are simple rules: re-sent setup (starting context × calls), connectors with tools of 3k+ tokens, plugins listing 40+ skills and agents, 2+ blocked calls, and single outputs of 8k+ tokens.
+
 ## Safety guarantees
 
 These are deliberate, and pull requests must keep them:
@@ -228,7 +253,7 @@ These are deliberate, and pull requests must keep them:
 - **Writes only its own files:** a tiny state file in the OS temp folder, and handoffs and snapshots under `~/.claude/context-guard-data/`. It never touches your project or your settings.
 - **No network access.** It uses only Node's built-in `fs`, `os` and `path`.
 - **No dependencies**, so nothing to audit and no supply-chain risk.
-- **Bounded work:** it reads at most 4 MB per message, so it's fast even with huge transcripts.
+- **Bounded work:** it reads at most 4 MB per message, so it's fast even with huge transcripts. Only `--breakdown`, which you run on purpose, reads more: the whole transcript up to 64 MB, then the first and last 16 MB.
 
 ## Design decisions
 

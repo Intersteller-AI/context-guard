@@ -364,6 +364,81 @@ test('a submodule-style .git file (no commondir) keeps its own handoff', () => {
   if (s.cli('--handoff-path', {}, sub) === s.cli('--handoff-path')) throw new Error('submodule should not share the parent handoff');
 });
 
+console.log('\nBreakdown: where the tokens go');
+const NOTION = '1fd4d60b-4996-4a82-9afc-a6cfb599a3ef';
+const att = attachment => JSON.stringify({ type: 'attachment', attachment });
+/** One Claude call recorded as two transcript lines with the same message id and usage. */
+function call(id, tokens, content, cacheRead = tokens - 10) {
+  const msg = c => JSON.stringify({ type: 'assistant', message: { id, model: M, content: c,
+    usage: { input_tokens: 2, cache_creation_input_tokens: 8, cache_read_input_tokens: cacheRead } } });
+  return [msg([{ type: 'text', text: 'thinking' }]), msg(content)];
+}
+const toolResult = (id, content, isError = false) =>
+  JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }] } });
+const BREAKDOWN_LINES = [
+  att({ type: 'prompt_snapshot', systemPrompt: ['S'.repeat(7000)],
+    tools: [{ name: 'Bash', description: 'B'.repeat(3500) }, ...['search', 'fetch', 'create'].map(n => ({ name: `mcp__${NOTION}__notion-${n}`, description: 'N'.repeat(3500) }))] }),
+  att({ type: 'skill_listing', skillCount: 3, content: `- bigplug:one: ${'x'.repeat(200)}\n- bigplug:two: y\n- mine: z` }),
+  att({ type: 'agent_listing_delta', addedLines: ['- bigplug:agent-a: helps', '- claude: catch-all'] }),
+  att({ type: 'mcp_instructions_delta', addedNames: [NOTION], addedBlocks: [`## ${NOTION}\nNotion holds docs.`] }),
+  att({ type: 'deferred_tools_delta', addedNames: ['CronCreate', `mcp__${NOTION}__notion-move`] }),
+  att({ type: 'hook_additional_context', hookName: 'SessionStart', content: ['H'.repeat(700)] }),
+  userMsg('build the thing'),
+  ...call('m1', 20000, [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'BIGFILE.md' } }]),
+  toolResult('t1', 'L'.repeat(35000)),
+  ...call('m2', 30000, [{ type: 'tool_use', id: 't2', name: 'Bash', input: { command: 'npm test' } }]),
+  toolResult('t2', 'PreToolUse:Bash hook error: [Gate] present the facts', true),
+  ...call('m3', 31000, [{ type: 'tool_use', id: 't3', name: 'Bash', input: { command: 'npm test' } }]),
+  toolResult('t3', [{ type: 'image', source: {} }]),
+  ...call('m4', 32000, [{ type: 'text', text: 'done' }]),
+];
+function breakdown(lines, { subagent } = {}) {
+  const s = sandbox({ lines });
+  const transcript = path.join(path.dirname(s.cfg), 'session.jsonl');
+  if (subagent) {
+    const dir = path.join(path.dirname(s.cfg), 'session', 'subagents');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'agent-x.jsonl'), call('sub1', 5000, [{ type: 'text', text: 'hi' }]).join('\n') + '\n');
+  }
+  return execFileSync(process.execPath, [SCRIPT, '--breakdown', '--transcript', transcript],
+    { cwd: s.cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: s.cfg, CONTEXT_GUARD_WINDOW: '200000' } }).toString();
+}
+test('counts each Claude call once, even when it spans several lines', () => {
+  const out = breakdown(BREAKDOWN_LINES);
+  if (!/Claude calls so far:\s+4\b/.test(out)) throw new Error(out);
+  if (!/Context at the first reply:\s+20\.0k/.test(out)) throw new Error('first reply');
+  if (!/Context now:\s+32\.0k/.test(out)) throw new Error('now');
+  if (!/Tokens sent in total:\s+113\.0k/.test(out)) throw new Error('total');
+});
+test('splits the starting context by source, with connector and plugin names', () => {
+  const out = breakdown(BREAKDOWN_LINES);
+  for (const want of ['Tool definitions (4 tools)', 'notion (connector)', 'Claude Code system prompt',
+    'Skill list (3 skills)', 'bigplug', 'Agent list (2 agents)', 'MCP server instructions (1 servers)',
+    'Names of tools loaded on demand (2)', 'Text added by hooks']) {
+    if (!out.includes(want)) throw new Error(`missing "${want}"\n${out}`);
+  }
+  if (out.includes(NOTION.slice(0, 8))) throw new Error('raw connector ID shown instead of its name');
+});
+test('lists the biggest tool outputs and the hook-blocked calls, with tips', () => {
+  const out = breakdown(BREAKDOWN_LINES);
+  if (!/≈\s*10\.0k\s+Read BIGFILE\.md/.test(out)) throw new Error('biggest output\n' + out);
+  if (!/Tool calls blocked by hooks: 1/.test(out)) throw new Error('blocked');
+  if (!/Large tool output stays in context/.test(out)) throw new Error('big-file tip');
+  if (!/re-sends the whole context/.test(out)) throw new Error('re-send tip');
+  if (!/Connectors and MCP servers/.test(out)) throw new Error('connector tip');
+});
+test('counts subagents separately', () => {
+  if (!/Subagents:\s+5\.0k\s+sent by 1 subagent/.test(breakdown(BREAKDOWN_LINES, { subagent: true }))) throw new Error('subagent line');
+});
+test('older transcripts without listings still get totals', () => {
+  const out = breakdown([userMsg('hi'), ...call('a', 15000, [{ type: 'text', text: 'hello' }]), ...call('b', 16000, [{ type: 'text', text: 'again' }])]);
+  if (!/does not record what is in it/.test(out)) throw new Error(out);
+  if (!/Claude calls so far:\s+2\b/.test(out)) throw new Error('calls');
+});
+test('empty transcript: says there is nothing to measure', () => {
+  if (!/nothing to measure/.test(breakdown([]))) throw new Error('message');
+});
+
 console.log('\nCLI');
 test('--handoff-path prints the per-project path and creates its folder', () => {
   const s = sandbox();
