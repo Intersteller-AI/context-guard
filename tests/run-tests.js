@@ -313,8 +313,12 @@ test('dispatches on hook_event_name when no --hook flag is given', () => {
 console.log('\nCLI');
 test('--handoff-path prints the per-project path and creates its folder', () => {
   const s = sandbox();
-  eq(s.cli('--handoff-path'), path.join(fs.realpathSync(s.cfg), 'context-guard-data', 'handoffs',
+  // The config dir is used exactly as given (CLAUDE_CONFIG_DIR); the project key comes from the
+  // process's real cwd, which on macOS resolves /var/... to /private/var/....
+  const printed = s.cli('--handoff-path');
+  eq(printed, path.join(s.cfg, 'context-guard-data', 'handoffs',
     fs.realpathSync(s.cwd).replace(/[^a-zA-Z0-9]/g, '-'), 'handoff.md'), 'path');
+  eq(fs.existsSync(path.dirname(printed)), true, 'folder created');
 });
 test('--report shows the handoff status', () => {
   const s = sandbox();
