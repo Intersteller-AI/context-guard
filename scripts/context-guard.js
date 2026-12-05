@@ -163,10 +163,52 @@ function projectKey(cwd) {
   return String(cwd || 'unknown').replace(/[^a-zA-Z0-9]/g, '-');
 }
 
+/** A path in one canonical form, so the same folder always gives the same key. */
+function normPath(p) {
+  const r = path.resolve(p);
+  return process.platform === 'win32' ? r.replace(/^[a-z]:/, d => d.toUpperCase()) : r;
+}
+
+/**
+ * The folder that names the project for carry-over. Inside a git worktree, the same place in the
+ * main checkout, so every worktree of a repo shares one handoff. The Claude desktop app starts
+ * each new chat in its own worktree, so keying by the raw cwd would never find the last
+ * chat's handoff. Anywhere else, the cwd itself.
+ * Reads .git files directly (no git process): a worktree's .git file says "gitdir: <dir>", and
+ * that dir's "commondir" file points to the main repository's .git folder.
+ */
+function carryOverRoot(cwd) {
+  if (!cwd) return cwd;
+  const start = normPath(cwd);
+  let dir = start;
+  for (let i = 0; i < 64; i++) {
+    const dotGit = path.join(dir, '.git');
+    let stat = null;
+    try { stat = fs.statSync(dotGit); } catch { /* keep looking up */ }
+    if (stat) {
+      if (!stat.isFile()) return start; // a main checkout: the cwd already names it
+      try {
+        const m = fs.readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+?)\s*$/m);
+        if (!m) return start;
+        const gitDir = path.resolve(dir, m[1]);
+        // Submodules have a .git file too, but no commondir: they are their own project.
+        const common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim());
+        // A bare repository has no main checkout; its own folder is a stable name for it.
+        const mainRoot = path.basename(common) === '.git' ? path.dirname(common) : common;
+        return normPath(path.join(mainRoot, path.relative(dir, start)));
+      } catch { return start; }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return start;
+}
+
 /** Paths for a project's carry-over files. Kept outside the project so they are never committed. */
 function handoffPaths(cwd) {
   const base = process.env.CONTEXT_GUARD_DATA_DIR || path.join(configDir(), 'context-guard-data');
-  const dir = path.join(base, 'handoffs', projectKey(cwd));
+  const dir = path.join(base, 'handoffs', projectKey(carryOverRoot(cwd)));
   return {
     dir,
     handoff: path.join(dir, 'handoff.md'),

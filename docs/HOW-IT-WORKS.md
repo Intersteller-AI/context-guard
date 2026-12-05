@@ -190,7 +190,7 @@ Added in v1.1. The goal is that moving to a new chat costs one word ("continue")
 └── offered.json   # {"file": "…/handoff.md", "mtimeMs": 1764913200000}
 ```
 
-`<project-key>` is the project folder with every non-alphanumeric character turned into `-`, the same scheme Claude Code uses for `~/.claude/projects/`. The files sit **outside the project on purpose**: they can contain prompts and paths, so they must never be committed by accident.
+`<project-key>` is the project folder with every non-alphanumeric character turned into `-`, the same scheme Claude Code uses for `~/.claude/projects/`. Inside a git worktree, the project folder is the matching place in the **main checkout**: the worktree's `.git` file names its git dir, and that dir's `commondir` file names the main repository. So every worktree of a repo shares one handoff. That matters because the Claude desktop app starts each chat in a fresh worktree (since v1.1.1). The files sit **outside the project on purpose**: they can contain prompts and paths, so they must never be committed by accident.
 
 Both `.md` files start with a marker line naming the session that wrote them:
 

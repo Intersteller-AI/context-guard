@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-06
+
+### Fixed
+- **New-chat carry-over now works in the Claude desktop app.** The app starts every chat in its own git worktree (`.claude/worktrees/<name>`), and handoffs were filed under that exact folder, so the next chat never found them. Handoffs are now filed under the main checkout, so every worktree of a repo shares one. Subfolders, worktrees kept outside the repo, submodules and non-git folders keep working as before. It reads `.git` files directly and runs no `git` process.
+- The test suite now has 51 tests, including real `git worktree` cases.
+
 ## [1.1.0] - 2026-12-05
 
 ### Added

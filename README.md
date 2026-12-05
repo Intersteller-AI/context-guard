@@ -158,7 +158,7 @@ Once installed you don't need to do anything. Keep working, and:
 **Moving to a new chat:**
 
 1. A handoff gets saved, either automatically at 90% or whenever you say *"handoff"*. It covers the goal, what's done and why, the current state, next steps and key facts.
-2. Open a new chat **in the same project folder**.
+2. Open a new chat **in the same project folder**. Git worktrees of the same repo count as the same project, so this also works in the Claude desktop app, which gives every chat its own worktree.
 3. context-guard shows: *"found a handoff from your last session here… Say "continue""*. Say **continue** and Claude picks up from the next steps.
 
 Each handoff is offered once, in the first new chat after it's saved, and only for 72 hours. If auto-compact happens first, the automatic snapshot is offered instead. That's a plain record of your recent requests, the files changed and Claude's last reply, so Claude checks it with you before relying on it.

@@ -61,8 +61,8 @@ function sandbox({ user, project, local, lines } = {}) {
     const out = exec(['--hook', mode], input, env);
     return out ? JSON.parse(out) : null;
   };
-  /** Runs a CLI mode (--report, --handoff-path) from the sandbox project folder. */
-  const cli = (flag, env = {}) => exec([flag], '', env, { cwd });
+  /** Runs a CLI mode (--report, --handoff-path) from the sandbox project folder (or `at`). */
+  const cli = (flag, env = {}, at = cwd) => exec([flag], '', env, { cwd: at });
   const dataDir = path.join(cfg, 'context-guard-data', 'handoffs', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
   return { run, hook, cli, setTranscript, cwd, cfg, sessionId, dataDir };
 }
@@ -308,6 +308,60 @@ test('dispatches on hook_event_name when no --hook flag is given', () => {
   writeHandoff(s, 'old', 'Via event name');
   const out = s.run({}, JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: 'x', cwd: s.cwd }));
   if (!out || !out.systemMessage.includes('Via event name')) throw new Error('expected an offer');
+});
+
+console.log('\nCarry-over: git worktrees (the desktop app starts each chat in its own)');
+let hasGit = true;
+try { execFileSync('git', ['--version'], { stdio: 'ignore' }); } catch { hasGit = false; }
+const git = (cwd, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'ignore' });
+/** A sandbox whose project is a git repo, plus worktrees at the given paths (relative to it). */
+function repoSandbox(...worktrees) {
+  const s = sandbox();
+  git(s.cwd, 'init', '-q');
+  git(s.cwd, 'commit', '-q', '--allow-empty', '-m', 'init');
+  const wts = worktrees.map((rel, i) => {
+    const wt = path.resolve(s.cwd, rel);
+    git(s.cwd, 'worktree', 'add', '-q', '-b', `wt${i}`, wt);
+    return wt;
+  });
+  return { s, wts };
+}
+const wtTest = (name, fn) => hasGit ? test(name, fn) : console.log(`  - ${name} (skipped: git not installed)`);
+
+wtTest('a handoff saved in the main checkout is offered in a new worktree chat', () => {
+  const { s, wts: [wt] } = repoSandbox('.claude/worktrees/chat-b');
+  writeHandoff(s, 'old', 'Fix the worktree bug');
+  const out = s.hook('session-start', { source: 'startup', cwd: wt });
+  if (!out || !out.systemMessage.includes('Fix the worktree bug')) throw new Error('expected an offer in the worktree');
+});
+wtTest('a handoff saved in one worktree is offered in the next one and in the main checkout', () => {
+  const { s, wts: [a, b] } = repoSandbox('.claude/worktrees/chat-a', '.claude/worktrees/chat-b');
+  const saved = s.cli('--handoff-path', {}, a);
+  eq(saved, s.cli('--handoff-path', {}, b), 'same path from both worktrees');
+  eq(saved, s.cli('--handoff-path'), 'same path as the main checkout');
+  fs.writeFileSync(saved, '<!-- context-guard session: chatA -->\n## Goal\nCarry me over\n');
+  const out = s.hook('session-start', { source: 'startup', session_id: 'chatB', cwd: b });
+  if (!out || !out.systemMessage.includes('Carry me over')) throw new Error('expected an offer in worktree b');
+});
+wtTest('works for a worktree outside the repo folder', () => {
+  const { s, wts: [wt] } = repoSandbox('../elsewhere');
+  writeHandoff(s, 'old', 'Outside');
+  if (!s.hook('session-start', { source: 'startup', cwd: wt })) throw new Error('expected an offer');
+});
+wtTest('a subfolder of a worktree maps to the same subfolder of the main checkout', () => {
+  const { s, wts: [wt] } = repoSandbox('.claude/worktrees/chat-b');
+  fs.mkdirSync(path.join(s.cwd, 'pkg'));
+  fs.mkdirSync(path.join(wt, 'pkg'));
+  eq(s.cli('--handoff-path', {}, path.join(wt, 'pkg')), s.cli('--handoff-path', {}, path.join(s.cwd, 'pkg')), 'path');
+  if (s.cli('--handoff-path', {}, path.join(wt, 'pkg')) === s.cli('--handoff-path')) throw new Error('subfolder should not share the root handoff');
+});
+test('a submodule-style .git file (no commondir) keeps its own handoff', () => {
+  const s = sandbox();
+  const sub = path.join(s.cwd, 'sub');
+  fs.mkdirSync(path.join(s.cwd, '.git', 'modules', 'sub'), { recursive: true });
+  fs.mkdirSync(sub);
+  fs.writeFileSync(path.join(sub, '.git'), 'gitdir: ../.git/modules/sub\n');
+  if (s.cli('--handoff-path', {}, sub) === s.cli('--handoff-path')) throw new Error('submodule should not share the parent handoff');
 });
 
 console.log('\nCLI');
