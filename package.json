@@ -1,6 +1,6 @@
 {
   "name": "context-guard",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Warns you before Claude Code's context window fills up, and helps you hand off to a fresh chat.",
   "license": "GPL-3.0-or-later",
   "author": "Priyanshu Sahu",

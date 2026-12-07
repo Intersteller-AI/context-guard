@@ -190,6 +190,8 @@ How to use fewer tokens:
   2. Connectors and MCP servers put their tools in every chat: Claude_Browser ≈9.3k, ...
 ```
 
+**Want to see it instead?** Ask *"show my token usage visually"* (or add `--html`). context-guard saves an interactive page next to your handoffs. It shows the starting context as a bar with one row per connector, plugin and hook. Untick the ones you could turn off, and move the slider for how many calls a chat makes, to see what you'd save. The page is one file that loads nothing from the network.
+
 The point most people miss: **every Claude call re-sends the whole context**, so what your chat *starts* with is paid for on every single step. Connectors you don't use, big plugins and hooks that block and retry cost far more than they look.
 
 ## Configuration

@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-08
+
+### Added
+- **Interactive token view.** Run `--breakdown --html` (or ask the skill to show your token usage visually) to save a page with:
+  - the starting context as a bar, and one row per source (connector, MCP server, plugin, hook), with the ones you can turn off marked
+  - toggles to untick sources and a "calls in a chat" slider that shows how many tokens you'd save
+  - the biggest tool outputs, blocked calls and the same tips as the text report
+- The page is one self-contained file. It loads nothing from the network, has a strict Content-Security-Policy, and follows your light or dark mode. It's saved next to your handoffs (`~/.claude/context-guard-data/handoffs/<project>/breakdown.html`), never in the project. Use `--out <file>` to save it somewhere else.
+- The test suite now has 60 tests.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added

@@ -392,15 +392,16 @@ const BREAKDOWN_LINES = [
   toolResult('t3', [{ type: 'image', source: {} }]),
   ...call('m4', 32000, [{ type: 'text', text: 'done' }]),
 ];
-function breakdown(lines, { subagent } = {}) {
+function breakdown(lines, { subagent, args = [], sandboxOut } = {}) {
   const s = sandbox({ lines });
+  if (sandboxOut) sandboxOut.s = s;
   const transcript = path.join(path.dirname(s.cfg), 'session.jsonl');
   if (subagent) {
     const dir = path.join(path.dirname(s.cfg), 'session', 'subagents');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'agent-x.jsonl'), call('sub1', 5000, [{ type: 'text', text: 'hi' }]).join('\n') + '\n');
   }
-  return execFileSync(process.execPath, [SCRIPT, '--breakdown', '--transcript', transcript],
+  return execFileSync(process.execPath, [SCRIPT, '--breakdown', '--transcript', transcript, ...args],
     { cwd: s.cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: s.cfg, CONTEXT_GUARD_WINDOW: '200000' } }).toString();
 }
 test('counts each Claude call once, even when it spans several lines', () => {
@@ -437,6 +438,46 @@ test('older transcripts without listings still get totals', () => {
 });
 test('empty transcript: says there is nothing to measure', () => {
   if (!/nothing to measure/.test(breakdown([]))) throw new Error('message');
+});
+/** The JSON data embedded in a saved page. */
+const pageData = html => JSON.parse(html.match(/const D=(.*);\n/)[1]);
+test('--html saves a self-contained page outside the project, with the sources as rows', () => {
+  const box = {};
+  const out = breakdown(BREAKDOWN_LINES, { args: ['--html'], sandboxOut: box });
+  const file = out.match(/Interactive view saved: (.+)/)[1].trim();
+  if (!file.startsWith(path.join(box.s.cfg, 'context-guard-data'))) throw new Error(`saved in the wrong place: ${file}`);
+  const html = fs.readFileSync(file, 'utf8');
+  if (/(src|href)=["']https?:/i.test(html)) throw new Error('page loads something from the network');
+  if (!/Content-Security-Policy" content="default-src 'none'/.test(html)) throw new Error('no CSP');
+  const d = pageData(html);
+  eq(d.calls, 4, 'calls');
+  eq(d.start, 20000, 'start');
+  const row = name => d.rows.find(r => r.label === name) || {};
+  eq(row('notion (connector)').off, true, 'connector can be turned off');
+  eq(row('bigplug').off, true, 'plugin can be turned off');
+  eq(row('Built-in tools').off, false, 'built-in tools are fixed');
+  eq(row('Hook: SessionStart').off, true, 'hook can be turned off');
+  if (!/4 skills?|2 skills/.test(row('bigplug').detail)) throw new Error(`plugin detail: ${row('bigplug').detail}`);
+  eq(d.rows.reduce((n, r) => n + r.tokens, 0), d.start, 'rows add up to the starting context');
+  eq(d.outputs[0].label, 'Read BIGFILE.md', 'biggest output');
+  eq(d.blocked, 1, 'blocked calls');
+});
+test('--html --out writes where asked, and transcript text cannot break out of the script', () => {
+  const box = {};
+  const evil = [...BREAKDOWN_LINES];
+  evil.splice(7, 0, ...call('m0', 20000, [{ type: 'tool_use', id: 'tx', name: 'Read', input: { file_path: '</script><img src=x onerror=alert(1)>' } }]),
+    toolResult('tx', 'x'));
+  const target = path.join(ROOT, `view-${counter}.html`);
+  breakdown(evil, { args: ['--html', '--out', target], sandboxOut: box });
+  const html = fs.readFileSync(target, 'utf8');
+  if (html.includes('</script><img')) throw new Error('raw </script> from the transcript reached the page');
+  if (!pageData(html).outputs.some(o => o.label.includes('</script><img'))) throw new Error('label lost');
+});
+test('without --html nothing is written', () => {
+  const box = {};
+  const out = breakdown(BREAKDOWN_LINES, { sandboxOut: box });
+  if (/Interactive view/.test(out)) throw new Error('mentioned a page');
+  eq(fs.existsSync(path.join(box.s.cfg, 'context-guard-data')), false, 'data folder created');
 });
 
 console.log('\nCLI');

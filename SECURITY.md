@@ -5,7 +5,7 @@
 context-guard runs automatically on every prompt you send, so here is exactly what it does:
 
 - **Reads** the end (up to 4 MB) of the current session's transcript, and Claude Code's settings files (`~/.claude/settings.json` and the project's `.claude/settings*.json`), only to get a token count and a window size.
-- **Reads the whole transcript** (up to 64 MB) only when you ask for a token breakdown (`--breakdown`, or "what's using my tokens"), plus the transcripts of that chat's subagents. It prints the result and writes nothing.
+- **Reads the whole transcript** (up to 64 MB) only when you ask for a token breakdown (`--breakdown`, or "what's using my tokens"), plus the transcripts of that chat's subagents. It prints the result and writes nothing, unless you add `--html`. Then it also saves `breakdown.html` in the carry-over folder below, or where `--out` says. That page is self-contained, with a Content-Security-Policy that blocks all network access. It contains the source sizes and tool labels (file paths, commands) from your transcript.
 - **Writes** one small file, `claude-context-guard-<session-id>.json`, in your OS temp folder. It contains only the last warning level, e.g. `{"warned":80}`.
 - **Writes carry-over files** to `~/.claude/context-guard-data/handoffs/<project>/` (change it with `CONTEXT_GUARD_DATA_DIR`, or turn it off with `CONTEXT_GUARD_HANDOFF=0`):
   - `snapshot.md`, before compaction. It holds your recent requests, changed file paths and Claude's last reply, taken from the transcript Claude Code already stores locally.
