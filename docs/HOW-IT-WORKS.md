@@ -245,12 +245,18 @@ These are Claude Code's internal records, not a documented format. Any that are 
 
 The tips are simple rules: re-sent setup (starting context × calls), connectors with tools of 3k+ tokens, plugins listing 40+ skills and agents, 2+ blocked calls, and single outputs of 8k+ tokens.
 
+### Interactive page (`--html`)
+
+Added in v1.3. The same analysis is regrouped by **source**: a connector's tool definitions, tool names loaded on demand and instructions add up to one row, and so do a plugin's skills and agents. Sources other than the built-in tools, your own skills and the desktop app's `ccd_*` tools are marked as ones you can turn off. The 12 biggest get their own row, the rest are folded into one, and whatever the records don't explain (your first message, memory files) is the last row, so the rows add up to the starting context.
+
+The page is written to `breakdown.html` in the project's carry-over folder, or to `--out <file>`. It's a single file: the data is embedded as JSON (with `<` escaped, so transcript text can't close the script), every label is set with `textContent`, and a Content-Security-Policy of `default-src 'none'` blocks any network access.
+
 ## Safety guarantees
 
 These are deliberate, and pull requests must keep them:
 
 - **Never blocks your prompt.** Every error is caught and the script still exits 0. A broken install degrades to silence.
-- **Writes only its own files:** a tiny state file in the OS temp folder, and handoffs and snapshots under `~/.claude/context-guard-data/`. It never touches your project or your settings.
+- **Writes only its own files:** a tiny state file in the OS temp folder, and handoffs, snapshots and the token page under `~/.claude/context-guard-data/` (the page goes elsewhere only if you pass `--out`). It never touches your project or your settings.
 - **No network access.** It uses only Node's built-in `fs`, `os` and `path`.
 - **No dependencies**, so nothing to audit and no supply-chain risk.
 - **Bounded work:** it reads at most 4 MB per message, so it's fast even with huge transcripts. Only `--breakdown`, which you run on purpose, reads more: the whole transcript up to 64 MB, then the first and last 16 MB.

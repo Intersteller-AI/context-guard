@@ -22,6 +22,7 @@
  *   --breakdown           Where the newest session's tokens go: starting context by source
  *                         (tools, connectors, plugins' skills and agents, hooks), tool output,
  *                         hook-blocked calls, and tips. --transcript <file> picks a session.
+ *                         Add --html to also save an interactive page (--out <file> to choose where).
  *
  * Config (environment variables, all optional):
  *   CONTEXT_GUARD_WINDOW            window size in tokens. Default: Claude Code's own
@@ -892,6 +893,174 @@ function formatBreakdown(a, transcriptPath, cwd) {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------------------------------------
+// Breakdown as an interactive page (--breakdown --html)
+
+const VIEW_MAX_ROWS = 12;
+
+/** Is a source something the user can turn off (a connector, MCP server, plugin or hook)? */
+function canTurnOff(key) {
+  return key !== 'built-in' && !key.startsWith('(') && !/^ccd_/.test(key);
+}
+
+/** The analysis as plain data for the page: one row per source the chat starts with. */
+function viewData(a, transcriptPath, cwd) {
+  const { size } = windowSize(a.last.tokens, a.last.model, cwd);
+  const src = new Map();
+  const put = (key, chars, part) => {
+    const s = src.get(key) || { chars: 0, parts: [] };
+    s.chars += chars;
+    if (part) s.parts.push(part);
+    src.set(key, s);
+  };
+  const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const g = a.listGroups;
+  for (const [k, v] of g.tools || []) put(k, v.chars, plural(v.count, 'tool'));
+  for (const [k, v] of g.deferred || []) put(k, v.chars, `${plural(v.count, 'tool name')} loaded on demand`);
+  for (const [k, v] of g.mcp || []) put(k, v.chars, 'instructions');
+  for (const [k, v] of g.skills || []) put(k, v.chars, plural(v.count, 'skill'));
+  for (const [k, v] of g.agents || []) put(k, v.chars, plural(v.count, 'agent'));
+
+  const rows = [];
+  for (const [k, v] of src) {
+    const label = k === 'built-in' ? 'Built-in tools' : k.startsWith('(') ? 'Your own and built-in skills, agents' : shortName(k, a.names);
+    rows.push({ label, detail: v.parts.join(' · '), tokens: toTok(v.chars), off: canTurnOff(k) });
+  }
+  const sys = a.start.find(s => s.key === 'system');
+  if (sys) rows.push({ label: 'Claude Code system prompt', detail: 'core instructions', tokens: toTok(sys.chars), off: false });
+  for (const [k, v] of g.hooks || []) rows.push({ label: `Hook: ${k}`, detail: 'text added at the start', tokens: toTok(v.chars), off: true });
+  rows.sort((x, y) => y.tokens - x.tokens);
+
+  const kept = rows.slice(0, VIEW_MAX_ROWS);
+  const rest = rows.slice(VIEW_MAX_ROWS);
+  if (rest.length) {
+    kept.push({ label: `${rest.length} smaller sources`, detail: clip(rest.map(r => r.label).join(', '), 120),
+      tokens: rest.reduce((n, r) => n + r.tokens, 0), off: false });
+  }
+  const other = a.first.tokens - rows.reduce((n, r) => n + r.tokens, 0);
+  if (other > 0) kept.push({ label: 'Your first message, memory, other', detail: 'CLAUDE.md, git status and the like', tokens: other, off: false });
+
+  return {
+    session: path.basename(transcriptPath, '.jsonl'),
+    model: a.last.model,
+    window: size,
+    start: a.first.tokens,
+    now: a.last.tokens,
+    calls: a.calls.length,
+    sent: a.totalSent,
+    cachePct: Math.round((a.cacheRead / Math.max(a.totalSent, 1)) * 100),
+    recorded: a.start.length > 0,
+    rows: kept,
+    outputs: a.items.slice(0, 8).map(i => ({ label: i.label, tokens: toTok(i.chars) })),
+    blocked: a.blocked.length,
+    blockedResent: a.blocked.reduce((n, b) => n + b.resent, 0),
+    tips: tips(a, size),
+    made: new Date().toISOString(),
+  };
+}
+
+/**
+ * A self-contained page: no network, no external files. All text from the transcript is put in
+ * with textContent, so nothing in it can run as HTML.
+ */
+function renderHtml(data) {
+  const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Where this chat's tokens go</title>
+<style>
+:root{--bg:#fafaf8;--card:#fff;--ink:#1a1a1a;--ink2:#666;--ink3:#878787;--line:rgba(11,11,11,.1);--tint:#f1efe8;--on:#f47230;--fix:#b4b2a9;--good:#0f7a2a;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#131313;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--ink3:#878787;--line:rgba(255,255,255,.1);--tint:#262624;--on:#e76624;--fix:#5f5e5a;--good:#4cc26a}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:0 auto;padding:2rem 1.25rem 3rem}h1{font-size:22px;font-weight:500;margin:0}h2{font-size:16px;font-weight:500;margin:2rem 0 .5rem}
+.meta{color:var(--ink3);font-size:12px;margin:.25rem 0 1.5rem}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{background:var(--tint);border-radius:8px;padding:.9rem 1rem}.kpi .l{font-size:13px;color:var(--ink2)}.kpi .v{font-size:24px;font-weight:500;font-variant-numeric:tabular-nums}
+#stack{display:flex;height:30px;border-radius:6px;overflow:hidden;margin:.5rem 0}.seg{height:100%;border-right:2px solid var(--bg);transition:flex-grow .3s}
+.legend{display:flex;gap:16px;font-size:12px;color:var(--ink2);flex-wrap:wrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.row{display:grid;grid-template-columns:22px minmax(0,220px) minmax(0,1fr) 64px;gap:10px;align-items:center;padding:7px 0;border-top:.5px solid var(--line);font-size:14px}
+.row label{cursor:pointer}.sub{font-size:12px;color:var(--ink3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track{height:12px;background:var(--tint);border-radius:3px;overflow:hidden}.fill{height:100%;border-radius:0 3px 3px 0}
+.tk{text-align:right;font-variant-numeric:tabular-nums}.row.out .name,.row.out .tk{color:var(--ink3);text-decoration:line-through}.row.out .fill{opacity:.3}
+.lock{color:var(--ink3);font-size:12px;text-align:center}
+.slider{display:flex;gap:12px;align-items:center;margin:1.25rem 0 .5rem;font-size:14px;color:var(--ink2)}.slider input{flex:1}
+.note{font-size:14px;color:var(--ink2)}.note b{color:var(--ink);font-weight:500}
+ol,ul{padding-left:1.25rem;margin:.25rem 0}li{margin:.35rem 0}.out-list li{display:flex;gap:12px}.out-list .tk{min-width:56px;text-align:right}
+.foot{margin-top:2rem;font-size:12px;color:var(--ink3)}
+</style></head><body><main>
+<h1>Where this chat's tokens go</h1>
+<div class="meta" id="meta"></div>
+<div class="kpis">
+<div class="kpi"><div class="l">Starts with</div><div class="v" id="kStart"></div></div>
+<div class="kpi"><div class="l">Context now</div><div class="v" id="kNow"></div></div>
+<div class="kpi"><div class="l">Claude calls</div><div class="v" id="kCalls"></div></div>
+<div class="kpi"><div class="l">Tokens sent in total</div><div class="v" id="kSent"></div></div>
+</div>
+<section id="startSec">
+<h2>What every call re-sends</h2>
+<div class="note">Untick what you could turn off, to see what you'd save.</div>
+<div id="stack" role="img" aria-label="Starting context split by source"></div>
+<div class="legend"><span><span class="sw" style="background:var(--on)"></span>You can turn it off</span><span><span class="sw" style="background:var(--fix)"></span>Fixed or shared</span></div>
+<div id="rows" style="margin-top:.75rem"></div>
+<div class="slider"><label for="calls">Calls in a chat</label><input type="range" id="calls" min="1" step="1"><b id="callsOut"></b></div>
+<div class="note" id="saveNote"></div>
+</section>
+<section id="outSec"><h2>Biggest tool outputs</h2><div class="note">These stay in the context for the rest of the chat.</div><ul class="out-list" id="outs"></ul></section>
+<section id="tipSec"><h2>How to use fewer tokens</h2><ol id="tips"></ol></section>
+<div class="foot">Sizes are estimates (about 3.5 characters per token) from what Claude Code recorded in this chat's transcript. Made by context-guard. Nothing on this page was sent anywhere.</div>
+</main>
+<script>
+const D=${json};
+const $=id=>document.getElementById(id);
+const fmt=t=>t>=1e6?(t/1e6).toFixed(1)+'M':t>=1000?(t/1000).toFixed(1)+'k':String(Math.round(t));
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+$('meta').textContent=D.session+' · '+D.model+' · '+fmt(D.window)+' window · '+new Date(D.made).toLocaleString();
+$('kStart').textContent=fmt(D.start);
+$('kNow').textContent=fmt(D.now)+' ('+Math.round(D.now/D.window*100)+'%)';
+$('kCalls').textContent=D.calls;
+$('kSent').textContent=fmt(D.sent);
+if(!D.recorded){$('startSec').replaceChildren(el('h2',null,'What every call re-sends'),el('div','note','This Claude Code version does not record what the '+fmt(D.start)+' starting context is made of.'))}
+else{
+  const max=Math.max(...D.rows.map(r=>r.tokens),1);
+  D.rows.forEach((r,i)=>{
+    r.on=true;
+    const row=el('div','row'),id='r'+i;
+    let box;
+    if(r.off){box=el('input');box.type='checkbox';box.checked=true;box.id=id;box.onchange=()=>{r.on=box.checked;row.classList.toggle('out',!r.on);update()}}
+    else{box=el('span','lock','—');box.title='Fixed or shared'}
+    const name=el(r.off?'label':'div','name');if(r.off)name.htmlFor=id;
+    name.append(el('div',null,r.label),el('div','sub',r.detail||''));
+    const track=el('div','track'),fill=el('div','fill');
+    fill.style.width=(r.tokens/max*100)+'%';fill.style.background=r.off?'var(--on)':'var(--fix)';track.append(fill);
+    row.append(box,name,track,el('div','tk',fmt(r.tokens)));$('rows').append(row);
+    r.seg=el('div','seg');r.seg.title=r.label+' '+fmt(r.tokens);r.seg.style.background=r.off?'var(--on)':'var(--fix)';$('stack').append(r.seg);
+  });
+  const s=$('calls');s.max=Math.max(300,D.calls*2);s.value=Math.max(D.calls,1);s.oninput=update;
+  update();
+}
+function update(){
+  const calls=+$('calls').value,saved=D.rows.reduce((n,r)=>n+(r.on?0:r.tokens),0),start=D.start-saved;
+  D.rows.forEach(r=>{r.seg.style.flexGrow=r.on?r.tokens:0.0001;r.seg.style.borderRightWidth=r.on?'2px':'0'});
+  $('callsOut').textContent=calls;
+  const n=$('saveNote');n.replaceChildren('A chat of '+calls+' calls re-sends ',el('b',null,fmt(start*calls)),' of setup.');
+  if(saved>0)n.append(' Turning off what you unticked saves ',el('b',null,fmt(saved*calls)),' ('+fmt(saved)+' per call).');
+}
+if(D.outputs.length){D.outputs.forEach(o=>{const li=el('li');li.append(el('span','tk',fmt(o.tokens)),el('span',null,o.label));$('outs').append(li)})}else $('outSec').remove();
+if(D.blocked){$('outSec')?.append(el('div','note','Tool calls blocked by hooks: '+D.blocked+'. Each retry re-sent the whole context (about '+fmt(D.blockedResent)+' in all).'))}
+if(D.tips.length)D.tips.forEach(t=>$('tips').append(el('li',null,t)));else $('tipSec').remove();
+</script></body></html>
+`;
+}
+
+/** Where --html writes: --out <file>, or the project's folder under the config dir. */
+function htmlPath(cwd) {
+  const i = process.argv.indexOf('--out');
+  if (i !== -1 && process.argv[i + 1]) return path.resolve(process.argv[i + 1]);
+  return path.join(handoffPaths(cwd).dir, 'breakdown.html');
+}
+
 /** The newest transcript for the cwd, or the one named with --transcript. */
 function pickTranscript(cwd) {
   const i = process.argv.indexOf('--transcript');
@@ -911,7 +1080,14 @@ function runBreakdown() {
     console.log(`No session transcript found for ${cwd} (looked in ${projectDirFor(cwd)}).`);
     return;
   }
-  console.log(formatBreakdown(analyze(readAllEntries(file), cwd), file, cwd));
+  const a = analyze(readAllEntries(file), cwd);
+  console.log(formatBreakdown(a, file, cwd));
+  if (process.argv.includes('--html') && a.first) {
+    const out = htmlPath(cwd);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, renderHtml(viewData(a, file, cwd)));
+    console.log(`\nInteractive view saved: ${out}`);
+  }
 }
 
 function runHandoffPath() {

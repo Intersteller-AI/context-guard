@@ -38,6 +38,8 @@ Show the user the key lines, then explain in plain words, in this order:
 
 Sizes are estimates. Don't change settings, plugins or connectors yourself. Suggest it and let the user decide.
 
+**Visual view** ("show it visually", "chart", "interactive view"): run `node "<script>" --breakdown --html`. The last line gives the saved page's path. Show the user the file (open or send it with whatever file or preview tool you have; otherwise give the full path). In it they can untick sources and set how many calls a chat makes to see the savings. Keep your reply to the two or three biggest things they can change.
+
 ## 3. Save a handoff ("handoff", or at 80%+)
 
 1. Get the path: `node "<script>" --handoff-path`. It prints the file path and creates its folder. The file lives in the user's Claude config folder, never in the project, so it can't be committed by accident.
