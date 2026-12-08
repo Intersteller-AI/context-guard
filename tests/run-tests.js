@@ -439,8 +439,13 @@ test('older transcripts without listings still get totals', () => {
 test('empty transcript: says there is nothing to measure', () => {
   if (!/nothing to measure/.test(breakdown([]))) throw new Error('message');
 });
-/** The JSON data embedded in a saved page. */
-const pageData = html => JSON.parse(html.match(/const D=(.*);\n/)[1]);
+/** The rows written into a saved page, read without running its script. */
+function pageRows(html) {
+  const re = /<div class="row" data-i="\d+">(<input|<span class="lock")[\s\S]*?class="name"><div>(.*?)<\/div><div class="sub">(.*?)<\/div>/g;
+  return [...html.matchAll(re)].map(m => ({ off: m[1] === '<input', label: m[2], detail: m[3] }));
+}
+/** The page with its script removed: what a preview that doesn't run scripts shows. */
+const noScript = html => html.replace(/<script>[\s\S]*?<\/script>/g, '');
 test('--html saves a self-contained page outside the project, with the sources as rows', () => {
   const box = {};
   const out = breakdown(BREAKDOWN_LINES, { args: ['--html'], sandboxOut: box });
@@ -449,20 +454,31 @@ test('--html saves a self-contained page outside the project, with the sources a
   const html = fs.readFileSync(file, 'utf8');
   if (/(src|href)=["']https?:/i.test(html)) throw new Error('page loads something from the network');
   if (!/Content-Security-Policy" content="default-src 'none'/.test(html)) throw new Error('no CSP');
-  const d = pageData(html);
-  eq(d.calls, 4, 'calls');
-  eq(d.start, 20000, 'start');
-  const row = name => d.rows.find(r => r.label === name) || {};
+  const rows = pageRows(html);
+  const row = name => rows.find(r => r.label === name) || {};
   eq(row('notion (connector)').off, true, 'connector can be turned off');
   eq(row('bigplug').off, true, 'plugin can be turned off');
   eq(row('Built-in tools').off, false, 'built-in tools are fixed');
   eq(row('Hook: SessionStart').off, true, 'hook can be turned off');
-  if (!/4 skills?|2 skills/.test(row('bigplug').detail)) throw new Error(`plugin detail: ${row('bigplug').detail}`);
-  eq(d.rows.reduce((n, r) => n + r.tokens, 0), d.start, 'rows add up to the starting context');
-  eq(d.outputs[0].label, 'Read BIGFILE.md', 'biggest output');
-  eq(d.blocked, 1, 'blocked calls');
+  if (!/skills?/.test(row('bigplug').detail)) throw new Error(`plugin detail: ${row('bigplug').detail}`);
+  const d = JSON.parse(html.match(/var D=(\{.*?\});/)[1]);
+  eq(d.tokens.length, rows.length, 'script data matches the rows');
+  eq(d.tokens.reduce((n, t) => n + t, 0), d.start, 'rows add up to the starting context');
 });
-test('--html --out writes where asked, and transcript text cannot break out of the script', () => {
+test('--html page shows every number without running its script', () => {
+  const box = {};
+  const out = breakdown(BREAKDOWN_LINES, { args: ['--html'], sandboxOut: box });
+  const html = noScript(fs.readFileSync(out.match(/Interactive view saved: (.+)/)[1].trim(), 'utf8'));
+  const kpi = label => (html.match(new RegExp(`<div class="l">${label}</div><div class="v">(.*?)</div>`)) || [])[1];
+  eq(kpi('Starts with'), '20.0k', 'starts with');
+  eq(kpi('Context now'), '32.0k (16%)', 'context now');
+  eq(kpi('Claude calls'), '4', 'calls');
+  eq(kpi('Tokens sent in total'), '113.0k', 'total sent');
+  for (const want of ['Read BIGFILE.md', 'Tool calls blocked by hooks: 1', 'How to use fewer tokens', 're-sent about', 'class="seg"']) {
+    if (!html.includes(want)) throw new Error(`missing without the script: "${want}"`);
+  }
+});
+test('--html --out writes where asked, and transcript text is escaped', () => {
   const box = {};
   const evil = [...BREAKDOWN_LINES];
   evil.splice(7, 0, ...call('m0', 20000, [{ type: 'tool_use', id: 'tx', name: 'Read', input: { file_path: '</script><img src=x onerror=alert(1)>' } }]),
@@ -470,8 +486,8 @@ test('--html --out writes where asked, and transcript text cannot break out of t
   const target = path.join(ROOT, `view-${counter}.html`);
   breakdown(evil, { args: ['--html', '--out', target], sandboxOut: box });
   const html = fs.readFileSync(target, 'utf8');
-  if (html.includes('</script><img')) throw new Error('raw </script> from the transcript reached the page');
-  if (!pageData(html).outputs.some(o => o.label.includes('</script><img'))) throw new Error('label lost');
+  if (html.includes('<img src=x')) throw new Error('raw HTML from the transcript reached the page');
+  if (!html.includes('&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;')) throw new Error('label lost');
 });
 test('without --html nothing is written', () => {
   const box = {};
