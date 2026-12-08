@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-08
+
+### Fixed
+- **The token page was empty in the Claude app.** The app shows local HTML files without running their scripts, and the page filled in every number with a script, so only headings showed. All numbers, rows, outputs and tips are now written into the page itself. The script only adds the toggles and the slider.
+- A new test checks the page with its script removed.
+
 ## [1.3.1] - 2026-12-08
 
 ### Fixed

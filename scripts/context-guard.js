@@ -964,97 +964,111 @@ function viewData(a, transcriptPath, cwd) {
   };
 }
 
+/** Text from the transcript, safe to put in HTML text and attributes. */
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
 /**
- * A self-contained page: no network, no external files. All text from the transcript is put in
- * with textContent, so nothing in it can run as HTML.
+ * A self-contained page: no network, no external files. Everything is written into the HTML, so
+ * it reads the same in previews that don't run scripts (the Claude app shows local files that
+ * way). The script only adds the toggles and the slider. Transcript text is escaped.
  */
 function renderHtml(data) {
-  const json = JSON.stringify(data).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  const pct = t => Math.round((t / data.window) * 100);
+  const made = new Date(data.made);
+  const two = n => String(n).padStart(2, '0');
+  const when = `${made.getFullYear()}-${two(made.getMonth() + 1)}-${two(made.getDate())} ${two(made.getHours())}:${two(made.getMinutes())}`;
+  const max = Math.max(1, ...data.rows.map(r => r.tokens));
+  const color = r => (r.off ? 'var(--on)' : 'var(--fix)');
+
+  const stack = data.rows.map((r, i) =>
+    `<div class="seg" data-i="${i}" title="${esc(r.label)} ${kTok(r.tokens)}" style="flex-grow:${r.tokens};background:${color(r)}"></div>`).join('');
+  const rows = data.rows.map((r, i) => `<div class="row" data-i="${i}">` +
+    (r.off ? `<input type="checkbox" id="r${i}" checked aria-label="Keep ${esc(r.label)}">` : '<span class="lock" title="Fixed or shared">—</span>') +
+    `<${r.off ? `label for="r${i}"` : 'div'} class="name"><div>${esc(r.label)}</div><div class="sub">${esc(r.detail)}</div></${r.off ? 'label' : 'div'}>` +
+    `<div class="track"><div class="fill" style="width:${((r.tokens / max) * 100).toFixed(1)}%;background:${color(r)}"></div></div>` +
+    `<div class="tk">${kTok(r.tokens)}</div></div>`).join('\n');
+  const canCut = data.rows.filter(r => r.off).reduce((n, r) => n + r.tokens, 0);
+
+  const startSec = data.recorded ? `
+<h2>What every call re-sends</h2>
+<div class="note">Orange rows are ones you can turn off: about <b>${kTok(canCut)}</b> of the ${kTok(data.start)} each call re-sends.<span class="js-only"> Untick them to see what you'd save.</span></div>
+<div id="stack" role="img" aria-label="Starting context split by source">${stack}</div>
+<div class="legend"><span><span class="sw" style="background:var(--on)"></span>You can turn it off</span><span><span class="sw" style="background:var(--fix)"></span>Fixed or shared</span></div>
+<div id="rows">
+${rows}
+</div>
+<div class="slider js-only"><label for="calls">Calls in a chat</label><input type="range" id="calls" min="1" step="1" max="${Math.max(300, data.calls * 2)}" value="${Math.max(data.calls, 1)}"><b id="callsOut">${data.calls}</b></div>
+<div class="note" id="saveNote">This chat's ${data.calls} calls re-sent about <b>${kTok(data.start * data.calls)}</b> of setup. Turning off every orange row would have saved about <b>${kTok(canCut * data.calls)}</b>.</div>`
+    : `<h2>What every call re-sends</h2><div class="note">This Claude Code version does not record what the ${kTok(data.start)} starting context is made of.</div>`;
+
+  const outSec = data.outputs.length || data.blocked ? `<h2>Biggest tool outputs</h2>
+<div class="note">These stay in the context for the rest of the chat.</div>
+<ul class="out-list">${data.outputs.map(o => `<li><span class="tk">${kTok(o.tokens)}</span><span>${esc(o.label)}</span></li>`).join('')}</ul>` +
+    (data.blocked ? `<div class="note">Tool calls blocked by hooks: ${data.blocked}. Each retry re-sent the whole context (about ${kTok(data.blockedResent)} in all).</div>` : '') : '';
+  const tipSec = data.tips.length ? `<h2>How to use fewer tokens</h2><ol>${data.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ol>` : '';
+
+  const js = JSON.stringify({ start: data.start, tokens: data.rows.map(r => r.tokens) }).replace(/</g, '\\u003c');
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>Where this chat's tokens go</title>
 <style>
-:root{--bg:#fafaf8;--card:#fff;--ink:#1a1a1a;--ink2:#666;--ink3:#878787;--line:rgba(11,11,11,.1);--tint:#f1efe8;--on:#f47230;--fix:#b4b2a9;--good:#0f7a2a;color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#131313;--card:#191919;--ink:#efefef;--ink2:#9c9c9c;--ink3:#878787;--line:rgba(255,255,255,.1);--tint:#262624;--on:#e76624;--fix:#5f5e5a;--good:#4cc26a}}
+:root{--bg:#fafaf8;--ink:#1a1a1a;--ink2:#666;--ink3:#878787;--line:rgba(11,11,11,.1);--tint:#f1efe8;--on:#f47230;--fix:#b4b2a9;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#131313;--ink:#efefef;--ink2:#9c9c9c;--ink3:#878787;--line:rgba(255,255,255,.1);--tint:#262624;--on:#e76624;--fix:#5f5e5a}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:760px;margin:0 auto;padding:2rem 1.25rem 3rem}h1{font-size:22px;font-weight:500;margin:0}h2{font-size:16px;font-weight:500;margin:2rem 0 .5rem}
 .meta{color:var(--ink3);font-size:12px;margin:.25rem 0 1.5rem}
 .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
 .kpi{background:var(--tint);border-radius:8px;padding:.9rem 1rem}.kpi .l{font-size:13px;color:var(--ink2)}.kpi .v{font-size:24px;font-weight:500;font-variant-numeric:tabular-nums}
-#stack{display:flex;height:30px;border-radius:6px;overflow:hidden;margin:.5rem 0}.seg{height:100%;border-right:2px solid var(--bg);transition:flex-grow .3s}
+#stack{display:flex;height:30px;border-radius:6px;overflow:hidden;margin:.75rem 0 .5rem}.seg{height:100%;border-right:2px solid var(--bg);transition:flex-grow .3s}
 .legend{display:flex;gap:16px;font-size:12px;color:var(--ink2);flex-wrap:wrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
-.row{display:grid;grid-template-columns:22px minmax(0,220px) minmax(0,1fr) 64px;gap:10px;align-items:center;padding:7px 0;border-top:.5px solid var(--line);font-size:14px}
+#rows{margin-top:.75rem}.row{display:grid;grid-template-columns:22px minmax(0,220px) minmax(0,1fr) 64px;gap:10px;align-items:center;padding:7px 0;border-top:.5px solid var(--line);font-size:14px}
 .row label{cursor:pointer}.sub{font-size:12px;color:var(--ink3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .track{height:12px;background:var(--tint);border-radius:3px;overflow:hidden}.fill{height:100%;border-radius:0 3px 3px 0}
 .tk{text-align:right;font-variant-numeric:tabular-nums}.row.out .name,.row.out .tk{color:var(--ink3);text-decoration:line-through}.row.out .fill{opacity:.3}
 .lock{color:var(--ink3);font-size:12px;text-align:center}
+html:not(.js) .js-only,html:not(.js) .row input{visibility:hidden}html:not(.js) .slider{display:none}
 .slider{display:flex;gap:12px;align-items:center;margin:1.25rem 0 .5rem;font-size:14px;color:var(--ink2)}.slider input{flex:1}
 .note{font-size:14px;color:var(--ink2)}.note b{color:var(--ink);font-weight:500}
-ol,ul{padding-left:1.25rem;margin:.25rem 0}li{margin:.35rem 0}.out-list li{display:flex;gap:12px}.out-list .tk{min-width:56px;text-align:right}
+ol,ul{padding-left:1.25rem;margin:.25rem 0}li{margin:.35rem 0}.out-list li{display:flex;gap:12px}.out-list .tk{min-width:56px}
 .foot{margin-top:2rem;font-size:12px;color:var(--ink3)}
 </style></head><body><main>
 <h1>Where this chat's tokens go</h1>
-<div class="meta" id="meta"></div>
+<div class="meta">${esc(data.session)} · ${esc(data.model)} · ${kTok(data.window)} window · ${when}</div>
 <div class="kpis">
-<div class="kpi"><div class="l">Starts with</div><div class="v" id="kStart"></div></div>
-<div class="kpi"><div class="l">Context now</div><div class="v" id="kNow"></div></div>
-<div class="kpi"><div class="l">Claude calls</div><div class="v" id="kCalls"></div></div>
-<div class="kpi"><div class="l">Tokens sent in total</div><div class="v" id="kSent"></div></div>
+<div class="kpi"><div class="l">Starts with</div><div class="v">${kTok(data.start)}</div></div>
+<div class="kpi"><div class="l">Context now</div><div class="v">${kTok(data.now)} (${pct(data.now)}%)</div></div>
+<div class="kpi"><div class="l">Claude calls</div><div class="v">${data.calls}</div></div>
+<div class="kpi"><div class="l">Tokens sent in total</div><div class="v">${kTok(data.sent)}</div></div>
 </div>
-<section id="startSec">
-<h2>What every call re-sends</h2>
-<div class="note">Untick what you could turn off, to see what you'd save.</div>
-<div id="stack" role="img" aria-label="Starting context split by source"></div>
-<div class="legend"><span><span class="sw" style="background:var(--on)"></span>You can turn it off</span><span><span class="sw" style="background:var(--fix)"></span>Fixed or shared</span></div>
-<div id="rows" style="margin-top:.75rem"></div>
-<div class="slider"><label for="calls">Calls in a chat</label><input type="range" id="calls" min="1" step="1"><b id="callsOut"></b></div>
-<div class="note" id="saveNote"></div>
-</section>
-<section id="outSec"><h2>Biggest tool outputs</h2><div class="note">These stay in the context for the rest of the chat.</div><ul class="out-list" id="outs"></ul></section>
-<section id="tipSec"><h2>How to use fewer tokens</h2><ol id="tips"></ol></section>
-<div class="foot">Sizes are estimates (about 3.5 characters per token) from what Claude Code recorded in this chat's transcript. Made by context-guard. Nothing on this page was sent anywhere.</div>
+${startSec}
+${outSec}
+${tipSec}
+<div class="foot">Sizes are estimates (about 3.5 characters per token) from what Claude Code recorded in this chat's transcript. ${data.cachePct}% of the tokens sent were re-read from cache. Made by context-guard. Nothing on this page was sent anywhere.</div>
 </main>
 <script>
-const D=${json};
-const $=id=>document.getElementById(id);
-const fmt=t=>t>=1e6?(t/1e6).toFixed(1)+'M':t>=1000?(t/1000).toFixed(1)+'k':String(Math.round(t));
-const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
-$('meta').textContent=D.session+' · '+D.model+' · '+fmt(D.window)+' window · '+new Date(D.made).toLocaleString();
-$('kStart').textContent=fmt(D.start);
-$('kNow').textContent=fmt(D.now)+' ('+Math.round(D.now/D.window*100)+'%)';
-$('kCalls').textContent=D.calls;
-$('kSent').textContent=fmt(D.sent);
-if(!D.recorded){$('startSec').replaceChildren(el('h2',null,'What every call re-sends'),el('div','note','This Claude Code version does not record what the '+fmt(D.start)+' starting context is made of.'))}
-else{
-  const max=Math.max(...D.rows.map(r=>r.tokens),1);
-  D.rows.forEach((r,i)=>{
-    r.on=true;
-    const row=el('div','row'),id='r'+i;
-    let box;
-    if(r.off){box=el('input');box.type='checkbox';box.checked=true;box.id=id;box.onchange=()=>{r.on=box.checked;row.classList.toggle('out',!r.on);update()}}
-    else{box=el('span','lock','—');box.title='Fixed or shared'}
-    const name=el(r.off?'label':'div','name');if(r.off)name.htmlFor=id;
-    name.append(el('div',null,r.label),el('div','sub',r.detail||''));
-    const track=el('div','track'),fill=el('div','fill');
-    fill.style.width=(r.tokens/max*100)+'%';fill.style.background=r.off?'var(--on)':'var(--fix)';track.append(fill);
-    row.append(box,name,track,el('div','tk',fmt(r.tokens)));$('rows').append(row);
-    r.seg=el('div','seg');r.seg.title=r.label+' '+fmt(r.tokens);r.seg.style.background=r.off?'var(--on)':'var(--fix)';$('stack').append(r.seg);
-  });
-  const s=$('calls');s.max=Math.max(300,D.calls*2);s.value=Math.max(D.calls,1);s.oninput=update;
-  update();
-}
+(function(){
+var D=${js};if(!document.getElementById('calls'))return;
+document.documentElement.className='js';
+var fmt=function(t){return t>=1e6?(t/1e6).toFixed(1)+'M':t>=1000?(t/1000).toFixed(1)+'k':String(Math.round(t))};
+var on=D.tokens.map(function(){return true}),slider=document.getElementById('calls');
 function update(){
-  const calls=+$('calls').value,saved=D.rows.reduce((n,r)=>n+(r.on?0:r.tokens),0),start=D.start-saved;
-  D.rows.forEach(r=>{r.seg.style.flexGrow=r.on?r.tokens:0.0001;r.seg.style.borderRightWidth=r.on?'2px':'0'});
-  $('callsOut').textContent=calls;
-  const n=$('saveNote');n.replaceChildren('A chat of '+calls+' calls re-sends ',el('b',null,fmt(start*calls)),' of setup.');
-  if(saved>0)n.append(' Turning off what you unticked saves ',el('b',null,fmt(saved*calls)),' ('+fmt(saved)+' per call).');
+  var calls=+slider.value,saved=0;
+  D.tokens.forEach(function(t,i){if(!on[i])saved+=t;var s=document.querySelector('.seg[data-i="'+i+'"]');s.style.flexGrow=on[i]?t:0.0001;s.style.borderRightWidth=on[i]?'2px':'0'});
+  document.getElementById('callsOut').textContent=calls;
+  var n=document.getElementById('saveNote'),b=function(x){var e=document.createElement('b');e.textContent=x;return e};
+  n.textContent='';n.append('A chat of '+calls+' calls re-sends ',b(fmt((D.start-saved)*calls)),' of setup.');
+  if(saved>0)n.append(' Turning off what you unticked saves ',b(fmt(saved*calls)),' ('+fmt(saved)+' per call).');
 }
-if(D.outputs.length){D.outputs.forEach(o=>{const li=el('li');li.append(el('span','tk',fmt(o.tokens)),el('span',null,o.label));$('outs').append(li)})}else $('outSec').remove();
-if(D.blocked){$('outSec')?.append(el('div','note','Tool calls blocked by hooks: '+D.blocked+'. Each retry re-sent the whole context (about '+fmt(D.blockedResent)+' in all).'))}
-if(D.tips.length)D.tips.forEach(t=>$('tips').append(el('li',null,t)));else $('tipSec').remove();
+document.querySelectorAll('.row input').forEach(function(box){
+  var i=+box.closest('.row').getAttribute('data-i');
+  box.onchange=function(){on[i]=box.checked;box.closest('.row').classList.toggle('out',!box.checked);update()};
+});
+slider.oninput=update;update();
+})();
 </script></body></html>
 `;
 }
