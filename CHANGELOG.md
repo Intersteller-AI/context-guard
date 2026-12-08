@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-08
+
+### Fixed
+- **Carry-over across worktrees now works when the project path has a short name or a symlink.** Git writes a worktree's main checkout in its long, real form (`C:\Users\runneradmin`, `/private/var`), while the cwd can come as a Windows 8.3 short name (`C:\Users\RUNNER~1`) or through a symlink (macOS `/var`). The two gave different handoff keys, so the next chat missed the handoff. Paths are now resolved to their real form before keying. This was also why CI failed on Windows and macOS since 1.1.1.
+
+### Changed
+- CI uses `actions/checkout@v5` and `actions/setup-node@v5` (the v4 actions run on the deprecated Node 20).
+
 ## [1.3.0] - 2026-12-08
 
 ### Added

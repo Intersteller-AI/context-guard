@@ -63,7 +63,7 @@ function sandbox({ user, project, local, lines } = {}) {
   };
   /** Runs a CLI mode (--report, --handoff-path) from the sandbox project folder (or `at`). */
   const cli = (flag, env = {}, at = cwd) => exec([flag], '', env, { cwd: at });
-  const dataDir = path.join(cfg, 'context-guard-data', 'handoffs', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  const dataDir = path.join(cfg, 'context-guard-data', 'handoffs', fs.realpathSync.native(cwd).replace(/[^a-zA-Z0-9]/g, '-'));
   return { run, hook, cli, setTranscript, cwd, cfg, sessionId, dataDir };
 }
 
@@ -487,7 +487,7 @@ test('--handoff-path prints the per-project path and creates its folder', () => 
   // process's real cwd, which on macOS resolves /var/... to /private/var/....
   const printed = s.cli('--handoff-path');
   eq(printed, path.join(s.cfg, 'context-guard-data', 'handoffs',
-    fs.realpathSync(s.cwd).replace(/[^a-zA-Z0-9]/g, '-'), 'handoff.md'), 'path');
+    fs.realpathSync.native(s.cwd).replace(/[^a-zA-Z0-9]/g, '-'), 'handoff.md'), 'path');
   eq(fs.existsSync(path.dirname(printed)), true, 'folder created');
 });
 test('--report shows the handoff status', () => {
