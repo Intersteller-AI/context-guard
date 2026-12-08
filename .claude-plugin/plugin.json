@@ -1,6 +1,6 @@
 {
   "name": "context-guard",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Watches how full Claude Code's context window is and tells you to start a new chat (with a handoff summary) before answer quality drops.",
   "author": {
     "name": "Priyanshu Sahu"

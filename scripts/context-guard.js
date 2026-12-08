@@ -167,9 +167,14 @@ function projectKey(cwd) {
   return String(cwd || 'unknown').replace(/[^a-zA-Z0-9]/g, '-');
 }
 
-/** A path in one canonical form, so the same folder always gives the same key. */
+/**
+ * A path in one canonical form, so the same folder always gives the same key. The real path
+ * expands Windows 8.3 short names (RUNNER~1 → runneradmin) and symlinks (macOS /var →
+ * /private/var), which git writes in their long form in a worktree's commondir.
+ */
 function normPath(p) {
-  const r = path.resolve(p);
+  let r = path.resolve(p);
+  try { r = fs.realpathSync.native(r); } catch { /* missing folder: keep it as given */ }
   return process.platform === 'win32' ? r.replace(/^[a-z]:/, d => d.toUpperCase()) : r;
 }
 
