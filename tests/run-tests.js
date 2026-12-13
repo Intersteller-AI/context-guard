@@ -439,60 +439,129 @@ test('older transcripts without listings still get totals', () => {
 test('empty transcript: says there is nothing to measure', () => {
   if (!/nothing to measure/.test(breakdown([]))) throw new Error('message');
 });
-/** The rows written into a saved page, read without running its script. */
-function pageRows(html) {
-  const re = /<div class="row" data-i="\d+">(<input|<span class="lock")[\s\S]*?class="name"><div>(.*?)<\/div><div class="sub">(.*?)<\/div>/g;
-  return [...html.matchAll(re)].map(m => ({ off: m[1] === '<input', label: m[2], detail: m[3] }));
+/** Puts chats into the sandbox's ~/.claude/projects, the way Claude Code stores them. */
+function addChat(s, folder, id, title, sizes, ageMs = 0) {
+  const dir = path.join(s.cfg, 'projects', folder);
+  fs.mkdirSync(dir, { recursive: true });
+  const lines = [JSON.stringify({ type: 'user', cwd: path.join(ROOT, folder), message: { role: 'user', content: `please ${title}` } })];
+  if (title) lines.push(JSON.stringify({ type: 'custom-title', customTitle: title, sessionId: id }));
+  sizes.forEach((t, i) => lines.push(...call(`${id}-${i}`, t, [{ type: 'text', text: 'ok' }])));
+  const file = path.join(dir, `${id}.jsonl`);
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  if (ageMs) { const t = (Date.now() - ageMs) / 1000; fs.utimesSync(file, t, t); }
+  return file;
 }
-/** The page with its script removed: what a preview that doesn't run scripts shows. */
-const noScript = html => html.replace(/<script>[\s\S]*?<\/script>/g, '');
-test('--html saves a self-contained page outside the project, with the sources as rows', () => {
+const savedPage = out => out.match(/Token page saved: (.+)/)[1].trim();
+/** The setup rows written into a saved page. */
+function pageRows(html) {
+  const re = /<div class="row"><div><div>(.*?)<\/div><div class="sub">(.*?)<\/div><\/div>[\s\S]*?<div class="num">(.*?)<\/div><div class="(can|fixed)">/g;
+  return [...html.matchAll(re)].map(m => ({ label: m[1], detail: m[2], size: m[3], off: m[4] === 'can' }));
+}
+test('--sessions ranks chats in all projects by tokens used, and skips old ones', () => {
+  const s = sandbox();
+  addChat(s, 'C--work-big', 'big1', 'Big refactor', [50000, 60000, 70000, 80000]);
+  addChat(s, 'C--work-small', 'small1', 'Quick question', [20000]);
+  addChat(s, 'C--work-old', 'old1', 'Last month', [900000, 900000], 30 * 86400000);
+  const out = s.cli('--sessions');
+  const big = out.indexOf('Big refactor');
+  const small = out.indexOf('Quick question');
+  if (big < 0 || small < 0 || big > small) throw new Error(`wrong order\n${out}`);
+  if (out.includes('Last month')) throw new Error('included a chat older than 7 days');
+  if (!/260\.0k\s+93%\s+Big refactor/.test(out)) throw new Error(`totals\n${out}`);
+  if (!/4 replies, and each one re-read the 50\.0k setup/.test(out)) throw new Error(`why line\n${out}`);
+});
+test('--sessions falls back to the first message when a chat has no title', () => {
+  const s = sandbox();
+  addChat(s, 'C--work-a', 'notitle', '', [10000, 11000]);
+  if (!/please\s*$/m.test(s.cli('--sessions')) && !s.cli('--sessions').includes('please')) throw new Error('no fallback title');
+});
+/** A chat that reads one big file early, then makes `after` more calls; `drop` compacts it halfway. */
+function fileHeavyChat(s, id, after, drop = false) {
+  const dir = path.join(s.cfg, 'projects', 'C--work-heavy');
+  fs.mkdirSync(dir, { recursive: true });
+  const lines = [JSON.stringify({ type: 'user', cwd: path.join(ROOT, 'heavy'), message: { role: 'user', content: 'read the spec' } }),
+    JSON.stringify({ type: 'custom-title', customTitle: 'Heavy reader', sessionId: id }),
+    ...call(`${id}-r`, 30000, [{ type: 'tool_use', id: `${id}-t`, name: 'Read', input: { file_path: 'SPEC.md' } }]),
+    toolResult(`${id}-t`, 'S'.repeat(35000 * 3.5))];
+  for (let i = 0; i < after; i++) {
+    const t = drop && i >= after / 2 ? 32000 : 66000;
+    lines.push(...call(`${id}-${i}`, t, [{ type: 'text', text: 'ok' }]));
+  }
+  fs.writeFileSync(path.join(dir, `${id}.jsonl`), lines.join('\n') + '\n');
+}
+const partOf = (out, label) => Number((out.match(new RegExp(`([\\d.]+)M\\s+\\d+%\\s+${label}`)) || [])[1]);
+test('--sessions explains why the biggest chats cost so much, and how to fix it', () => {
+  const s = sandbox();
+  fileHeavyChat(s, 'heavy1', 120);
+  const out = s.cli('--sessions');
+  for (const want of ['Why "Heavy reader" used', 'Setup re-read on every reply (30.0k × 121)',
+    'Files Claude read (1 time, 35.0k in all)', 'How to fix it:', 'read only the part of a file', 'Start a new chat for each task']) {
+    if (!out.includes(want)) throw new Error(`missing "${want}"\n${out}`);
+  }
+  eq(partOf(out, 'Files Claude read'), 4.2, 'file cost: 35k re-read by 120 later calls');
+});
+test('a compaction stops what came before it from counting', () => {
+  const s = sandbox();
+  fileHeavyChat(s, 'heavy2', 120, true);
+  const out = s.cli('--sessions');
+  if (!/compacted 1 time\)/.test(out)) throw new Error(`no compaction seen\n${out}`);
+  eq(partOf(out, 'Files Claude read'), 2.1, 'file cost stops at the compaction');
+});
+test('the parts of a chat never add up to more than its total', () => {
+  const s = sandbox();
+  fileHeavyChat(s, 'heavy3', 10); // the file estimate is bigger than what the calls report
+  const out = s.cli('--sessions');
+  const block = out.slice(out.indexOf('Why "Heavy reader"'), out.indexOf('How to fix it') > 0 ? out.indexOf('How to fix it') : undefined);
+  const pcts = [...block.matchAll(/\s(\d+)%\s/g)].map(m => Number(m[1]));
+  if (!pcts.length || pcts.reduce((a, b) => a + b, 0) > 101) throw new Error(`parts add up to ${pcts.reduce((a, b) => a + b, 0)}%\n${block}`);
+});
+test('--html saves a plain page outside the project, with chats, this chat and the setup', () => {
   const box = {};
   const out = breakdown(BREAKDOWN_LINES, { args: ['--html'], sandboxOut: box });
-  const file = out.match(/Interactive view saved: (.+)/)[1].trim();
+  addChat(box.s, 'C--work-x', 'other', 'Another chat', [40000, 45000]);
+  const file = savedPage(out);
   if (!file.startsWith(path.join(box.s.cfg, 'context-guard-data'))) throw new Error(`saved in the wrong place: ${file}`);
   const html = fs.readFileSync(file, 'utf8');
+  if (/<script/i.test(html)) throw new Error('the page should need no script');
   if (/(src|href)=["']https?:/i.test(html)) throw new Error('page loads something from the network');
   if (!/Content-Security-Policy" content="default-src 'none'/.test(html)) throw new Error('no CSP');
+  for (const want of ['Why this chat costs so much', 'Setup, the same in every chat: <b>20.0k</b>',
+    'This conversation so far: <b>12.0k</b>', '<b>32.0k</b> per reply now', 'adds up to <b>113.0k</b>', 'What you can do']) {
+    if (!html.includes(want)) throw new Error(`missing "${want}"`);
+  }
   const rows = pageRows(html);
   const row = name => rows.find(r => r.label === name) || {};
-  eq(row('notion (connector)').off, true, 'connector can be turned off');
-  eq(row('bigplug').off, true, 'plugin can be turned off');
-  eq(row('Built-in tools').off, false, 'built-in tools are fixed');
-  eq(row('Hook: SessionStart').off, true, 'hook can be turned off');
-  if (!/skills?/.test(row('bigplug').detail)) throw new Error(`plugin detail: ${row('bigplug').detail}`);
-  const d = JSON.parse(html.match(/var D=(\{.*?\});/)[1]);
-  eq(d.tokens.length, rows.length, 'script data matches the rows');
-  eq(d.tokens.reduce((n, t) => n + t, 0), d.start, 'rows add up to the starting context');
+  eq(row('notion connector').off, true, 'connector can be turned off');
+  eq(row('bigplug plugin').off, true, 'plugin can be turned off');
+  eq(row("Claude Code&#39;s own tools").off, false, 'built-in tools are fixed');
+  eq(row('SessionStart hook').off, true, 'hook can be turned off');
+  if (!/skills?/.test(row('bigplug plugin').detail)) throw new Error(`plugin detail: ${row('bigplug plugin').detail}`);
 });
-test('--html page shows every number without running its script', () => {
+test('--html lists the chats of the last days when there are any', () => {
   const box = {};
-  const out = breakdown(BREAKDOWN_LINES, { args: ['--html'], sandboxOut: box });
-  const html = noScript(fs.readFileSync(out.match(/Interactive view saved: (.+)/)[1].trim(), 'utf8'));
-  const kpi = label => (html.match(new RegExp(`<div class="l">${label}</div><div class="v">(.*?)</div>`)) || [])[1];
-  eq(kpi('Starts with'), '20.0k', 'starts with');
-  eq(kpi('Context now'), '32.0k (16%)', 'context now');
-  eq(kpi('Claude calls'), '4', 'calls');
-  eq(kpi('Tokens sent in total'), '113.0k', 'total sent');
-  for (const want of ['Read BIGFILE.md', 'Tool calls blocked by hooks: 1', 'How to use fewer tokens', 're-sent about', 'class="seg"']) {
-    if (!html.includes(want)) throw new Error(`missing without the script: "${want}"`);
-  }
+  breakdown(BREAKDOWN_LINES, { sandboxOut: box });
+  addChat(box.s, 'C--work-x', 'other', 'Another chat', [40000, 45000]);
+  const transcript = path.join(path.dirname(box.s.cfg), 'session.jsonl');
+  const out = execFileSync(process.execPath, [SCRIPT, '--breakdown', '--html', '--transcript', transcript],
+    { cwd: box.s.cwd, env: { ...process.env, CLAUDE_CONFIG_DIR: box.s.cfg, CONTEXT_GUARD_WINDOW: '200000' } }).toString();
+  const html = fs.readFileSync(savedPage(out), 'utf8');
+  if (!html.includes('Which chats used the most') || !html.includes('Another chat')) throw new Error('chats section missing');
 });
 test('--html --out writes where asked, and transcript text is escaped', () => {
   const box = {};
   const evil = [...BREAKDOWN_LINES];
-  evil.splice(7, 0, ...call('m0', 20000, [{ type: 'tool_use', id: 'tx', name: 'Read', input: { file_path: '</script><img src=x onerror=alert(1)>' } }]),
-    toolResult('tx', 'x'));
+  evil.splice(7, 0, ...call('m0', 20000, [{ type: 'tool_use', id: 'tx', name: 'Read', input: { file_path: `</style><img src=x onerror=alert(1)>${'p'.repeat(40000)}` } }]),
+    toolResult('tx', 'x'.repeat(40000)));
   const target = path.join(ROOT, `view-${counter}.html`);
   breakdown(evil, { args: ['--html', '--out', target], sandboxOut: box });
   const html = fs.readFileSync(target, 'utf8');
   if (html.includes('<img src=x')) throw new Error('raw HTML from the transcript reached the page');
-  if (!html.includes('&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;')) throw new Error('label lost');
+  if (!html.includes('&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;')) throw new Error('label lost');
 });
 test('without --html nothing is written', () => {
   const box = {};
   const out = breakdown(BREAKDOWN_LINES, { sandboxOut: box });
-  if (/Interactive view/.test(out)) throw new Error('mentioned a page');
+  if (/Token page/.test(out)) throw new Error('mentioned a page');
   eq(fs.existsSync(path.join(box.s.cfg, 'context-guard-data')), false, 'data folder created');
 });
 

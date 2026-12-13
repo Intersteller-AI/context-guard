@@ -245,11 +245,17 @@ These are Claude Code's internal records, not a documented format. Any that are 
 
 The tips are simple rules: re-sent setup (starting context × calls), connectors with tools of 3k+ tokens, plugins listing 40+ skills and agents, 2+ blocked calls, and single outputs of 8k+ tokens.
 
-### Interactive page (`--html`)
+### Chats ranking (`--sessions`)
 
-Added in v1.3. The same analysis is regrouped by **source**: a connector's tool definitions, tool names loaded on demand and instructions add up to one row, and so do a plugin's skills and agents. Sources other than the built-in tools, your own skills and the desktop app's `ccd_*` tools are marked as ones you can turn off. The 12 biggest get their own row, the rest are folded into one, and whatever the records don't explain (your first message, memory files) is the last row, so the rows add up to the starting context.
+Added in v1.4. It looks at every transcript under `~/.claude/projects/` changed in the last 7 days (`--days <n>`, up to 90; at most the 300 newest), and for each one adds up the tokens of every Claude call (counted once per `message.id`, plus its subagents). To stay fast it parses only reply, title and first user lines. The title is the chat's name in the app (`custom-title`), a CLI `summary`, or the first message. The project is the folder name, with worktrees mapped to the main checkout. The "why" line says whether re-reading the setup (setup × replies) or the growing conversation made up most of it.
 
-The page is written to `breakdown.html` in the project's carry-over folder, or to `--out <file>`. It's a single file: the data is embedded as JSON (with `<` escaped, so transcript text can't close the script), every label is set with `textContent`, and a Content-Security-Policy of `default-src 'none'` blocks any network access.
+**Why and how to fix it.** The 3 biggest chats, and the current one, are read in full. Their total is split into parts: the setup (its size × replies); each kind of tool output (files read, command output, screenshots and browser pages, web pages, searches, each connector's results, subagent reports); what Claude wrote (replies, tool inputs such as code it writes, and reasoning); your messages; and subagents' own chats. Each piece's cost is its size times the replies after it, up to the next compaction (a drop of more than 30% in context between two replies). Sizes are characters ÷ 3.5, so the tool-output parts are scaled down if they'd claim more than is left after the setup, and whatever is left over is shown as "Other". Fixes are ranked by what they would have saved: new chats every ~100 replies (simulated by restarting the context at the setup every 100 calls), halving the biggest kind of output, the turn-off-able setup × replies, and the context hooks' blocked retries re-sent.
+
+### Page (`--html`)
+
+Added in v1.3, rewritten in plain words in v1.4. It has four parts: the chats ranking above; this chat's cost as setup plus conversation; the setup by **source** (a connector's tools, tool names and instructions add up to one row, and so do a plugin's skills and agents; everything but the built-in tools, your own skills and the app's `ccd_*` tools is marked as something you can turn off; the 10 biggest get rows, the rest one row, plus one for what the records don't explain); and a short list of what to do.
+
+The page is written to `breakdown.html` in the project's carry-over folder, or to `--out <file>`. It's one file with no scripts: every value is written into the HTML, with transcript text escaped, so it reads the same in the Claude app's preview (which doesn't run scripts) as in a browser. A Content-Security-Policy of `default-src 'none'` blocks any network access.
 
 ## Safety guarantees
 

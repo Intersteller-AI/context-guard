@@ -1,6 +1,6 @@
 ---
 name: context-guard
-description: Check how full the current chat's context window is, show what is using the tokens (tools, connectors, plugins, skills, hooks, files read), save a handoff so a new chat can continue the work, or continue from a saved handoff. Use when the user asks "how full is my context", "should I start a new chat", "context check", "what's using my tokens" / "why is this chat using so many tokens" / "token breakdown" / "which plugin uses the most tokens", "handoff" / "write a handoff" / "save a handoff", "continue" / "continue from last session" / "where did we leave off", or when a [context-guard] note says the context is filling up or that a handoff exists.
+description: Check how full the current chat's context window is, show what is using the tokens (tools, connectors, plugins, skills, hooks, files read), save a handoff so a new chat can continue the work, or continue from a saved handoff. Use when the user asks "how full is my context", "should I start a new chat", "context check", "what's using my tokens" / "why is this chat using so many tokens" / "token breakdown" / "which plugin uses the most tokens", "which chat / session is eating my tokens", "show my token usage visually", "handoff" / "write a handoff" / "save a handoff", "continue" / "continue from last session" / "where did we leave off", or when a [context-guard] note says the context is filling up or that a handoff exists.
 ---
 
 # context-guard
@@ -38,7 +38,11 @@ Show the user the key lines, then explain in plain words, in this order:
 
 Sizes are estimates. Don't change settings, plugins or connectors yourself. Suggest it and let the user decide.
 
-**Visual view** ("show it visually", "chart", "interactive view"): run `node "<script>" --breakdown --html`. The last line gives the saved page's path. Show the user the file (open or send it with whatever file or preview tool you have; otherwise give the full path). In it they can untick sources and set how many calls a chat makes to see the savings. Keep your reply to the two or three biggest things they can change.
+**Which chats use the most** ("which session is eating my tokens"): run `node "<script>" --sessions` (add `--days <n>` for another range; 7 by default). It ranks every chat in all projects by tokens used, with one line on why each cost what it did. For the biggest chats it also prints why (the parts of the total) and how to fix it (each fix with what it would have saved). Name the top chats, the biggest part of each, and the one or two fixes that save the most, in plain words.
+
+**Visual view** ("show it visually", "chart"): run `node "<script>" --breakdown --html`. The last line gives the saved page's path. Show the user the file (open or send it with whatever file or preview tool you have; otherwise give the full path). The page is in plain words: which chats used the most, why this chat costs what it does, what is in the setup, and what to do. Keep your reply short: the top chat, and the one or two things they can change.
+
+When explaining, use plain words: "Claude re-reads the whole chat before every reply", "setup" (not "starting context"), "replies" (not "calls"). Avoid "context window", "cache" and "tool definitions" unless the user uses them.
 
 ## 3. Save a handoff ("handoff", or at 80%+)
 

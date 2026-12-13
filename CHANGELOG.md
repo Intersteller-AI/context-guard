@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-14
+
+### Added
+- **"Which chat is eating my tokens?"** A new `--sessions` mode ranks your chats from the last 7 days, in all projects, by tokens used. Each line has the chat's name, project, number of replies, when it was last used, its share of the total, and one plain sentence on why it cost what it did. `--days <n>` picks another range.
+- **Why each big chat cost so much, and how to fix it.** For the 3 biggest chats (and the current one), `--sessions` and the page split the total into parts that add up to it: the setup re-read on every reply, files Claude read, command output, screenshots and browser pages, connector results, what Claude wrote, your messages, subagents. Anything added to a chat is counted for every later reply, up to the next compaction. Then it lists the fixes that would have saved the most, each with an estimate: new chats every task or ~100 replies, reading parts of files, shorter command output, text instead of screenshots, turning off unused connectors and plugins in that project, and hooks that keep blocking.
+
+### Changed
+- **The token page is rewritten in plain words.** It now opens with which chats used the most, then why this chat costs so much (setup plus conversation, re-read on every reply), what is in the setup with "You can turn off" or "Always there" on each part and plain names ("Built-in browser" instead of `Claude_Browser`), and a short list of what to do. The toggles and slider are gone, so the page has no scripts at all.
+- Totals of a billion tokens or more show as `B`.
+
 ## [1.3.2] - 2026-12-08
 
 ### Fixed

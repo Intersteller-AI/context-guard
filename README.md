@@ -190,7 +190,29 @@ How to use fewer tokens:
   2. Connectors and MCP servers put their tools in every chat: Claude_Browser ≈9.3k, ...
 ```
 
-**Want to see it instead?** Ask *"show my token usage visually"* (or add `--html`). context-guard saves an interactive page next to your handoffs. It shows the starting context as a bar with one row per connector, plugin and hook. Untick the ones you could turn off, and move the slider for how many calls a chat makes, to see what you'd save. The page is one file that loads nothing from the network.
+**Which chat is eating my tokens?** Ask exactly that (or run `--sessions`). You get your chats from the last 7 days, in all projects, ranked by tokens used, with why each one cost what it did:
+
+```
+Which chats used the most tokens (last 7 days, all projects): 1.5B in 18 chats
+
+ 1. 394.3M   27%  Job search vol 1
+              ai-job-search · 858 replies · 6 days ago. 858 replies, and the chat grew to 802.8k, all re-read on every reply.
+ 2. 308.7M   21%  LinkedIn weekly learning updates
+              linkedin-content-agent · 1064 replies · 2 h ago. ...
+
+Why the biggest chats cost so much, and how to fix it (estimates):
+
+  Why "LinkedIn weekly learning updates" used 308.7M (compacted 4 times):
+      86.9M   28%  Setup re-read on every reply (81.7k × 1064)
+      77.4M   25%  Screenshots and pages in the browser (942 times, 463.7k in all), re-read on later replies
+      ...
+  How to fix it:
+    1. Start a new chat for each task, or about every 100 replies (say "handoff" first, then "continue" in the new chat). Would have saved about 175.7M.
+    2. In linkedin-content-agent, turn off what it doesn't use: ecc plugin, Built-in browser, Computer control (45.2k of setup per reply). Would have saved about 48.1M.
+    3. Ask Claude to read pages as text instead of taking screenshots, and to take fewer of them. Would have saved about 38.7M, by halving it.
+```
+
+**Want to see it instead?** Ask *"show my token usage visually"* (or add `--html`). context-guard saves a page in plain words next to your handoffs: which chats used the most, why this chat costs what it does, what is in the setup Claude re-reads every reply (marking what you can turn off), and what to do about it. The page is one file with no scripts, and loads nothing from the network.
 
 The point most people miss: **every Claude call re-sends the whole context**, so what your chat *starts* with is paid for on every single step. Connectors you don't use, big plugins and hooks that block and retry cost far more than they look.
 
