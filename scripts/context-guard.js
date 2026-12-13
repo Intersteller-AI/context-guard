@@ -22,7 +22,10 @@
  *   --breakdown           Where the newest session's tokens go: starting context by source
  *                         (tools, connectors, plugins' skills and agents, hooks), tool output,
  *                         hook-blocked calls, and tips. --transcript <file> picks a session.
- *                         Add --html to also save an interactive page (--out <file> to choose where).
+ *                         Add --html to also save a page in plain words, with your chats ranked
+ *                         (--out <file> to choose where, --days <n> for how far back).
+ *   --sessions            Your chats in all projects over the last 7 days (--days <n>), ranked by
+ *                         tokens used, with why each one cost what it did.
  *
  * Config (environment variables, all optional):
  *   CONTEXT_GUARD_WINDOW            window size in tokens. Default: Claude Code's own
@@ -529,7 +532,7 @@ const CHARS_PER_TOKEN = 3.5; // rough average for this mix of prose, code and JS
 const IMAGE_TOKENS = 1600;   // a typical screenshot
 
 const toTok = chars => Math.round(chars / CHARS_PER_TOKEN);
-const kTok = t => t >= 1e6 ? `${(t / 1e6).toFixed(1)}M` : t >= 1000 ? `${(t / 1000).toFixed(1)}k` : String(Math.round(t));
+const kTok = t => t >= 1e9 ? `${(t / 1e9).toFixed(1)}B` : t >= 1e6 ? `${(t / 1e6).toFixed(1)}M` : t >= 1000 ? `${(t / 1000).toFixed(1)}k` : String(Math.round(t));
 
 function readHeadEntries(file, bytes) {
   const fd = fs.openSync(file, 'r');
@@ -722,7 +725,7 @@ function analyze(entries, cwd) {
       const use = uses.get(p.tool_use_id) || { name: 'unknown tool', input: {} };
       const chars = resultChars(p.content);
       addTo(byTool, use.name, chars);
-      items.push({ label: toolLabel(use, cwd), chars });
+      items.push({ label: toolLabel(use, cwd), chars, name: use.name, idx });
       if (p.is_error && /hook (error|blocked)|blocked by (a |the )?hook/i.test(textOf(p.content))) {
         const next = calls.find(k => k.idx > idx);
         blocked.push({ label: toolLabel(use, cwd), resent: next ? next.tokens : 0 });
@@ -899,51 +902,80 @@ function formatBreakdown(a, transcriptPath, cwd) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Breakdown as an interactive page (--breakdown --html)
+// Token page (--breakdown --html) and the chats ranking (--sessions)
 
-const VIEW_MAX_ROWS = 12;
+const VIEW_MAX_ROWS = 10;
+const SESSIONS_MAX_FILES = 300;
 
 /** Is a source something the user can turn off (a connector, MCP server, plugin or hook)? */
 function canTurnOff(key) {
   return key !== 'built-in' && !key.startsWith('(') && !/^ccd_/.test(key);
 }
 
+const FRIENDLY = {
+  Claude_Browser: 'Built-in browser',
+  'claude-artifacts': 'Artifacts (publishing pages)',
+  'claude-in-chrome': 'Chrome browser control',
+  'computer-use': 'Computer control',
+  visualize: 'Inline charts',
+};
+
+/** A name a person recognises, with what kind of thing it is. */
+function plainName(key, names, kind) {
+  if (key === 'built-in') return "Claude Code's own tools";
+  if (key.startsWith('(')) return 'Your own skills and agents';
+  if (/^ccd_/.test(key)) return `Claude app tools (${key})`;
+  if (FRIENDLY[key]) return FRIENDLY[key];
+  if (isConnectorId(key)) {
+    const known = names && names.get(key);
+    return known ? `${known} connector` : `Connector ${key.slice(0, 8)}`;
+  }
+  return kind === 'plugin' ? `${key} plugin` : key;
+}
+
 /** The analysis as plain data for the page: one row per source the chat starts with. */
 function viewData(a, transcriptPath, cwd) {
   const { size } = windowSize(a.last.tokens, a.last.model, cwd);
   const src = new Map();
-  const put = (key, chars, part) => {
-    const s = src.get(key) || { chars: 0, parts: [] };
+  const put = (key, chars, part, kind) => {
+    const s = src.get(key) || { chars: 0, parts: [], kind };
     s.chars += chars;
     if (part) s.parts.push(part);
+    if (kind === 'plugin') s.kind = 'plugin';
     src.set(key, s);
   };
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const g = a.listGroups;
-  for (const [k, v] of g.tools || []) put(k, v.chars, plural(v.count, 'tool'));
-  for (const [k, v] of g.deferred || []) put(k, v.chars, `${plural(v.count, 'tool name')} loaded on demand`);
-  for (const [k, v] of g.mcp || []) put(k, v.chars, 'instructions');
-  for (const [k, v] of g.skills || []) put(k, v.chars, plural(v.count, 'skill'));
-  for (const [k, v] of g.agents || []) put(k, v.chars, plural(v.count, 'agent'));
+  const toolCount = new Map();
+  for (const [k, v] of g.tools || []) toolCount.set(k, (toolCount.get(k) || 0) + v.count);
+  for (const [k, v] of g.deferred || []) toolCount.set(k, (toolCount.get(k) || 0) + v.count);
+  for (const [k, v] of g.tools || []) put(k, v.chars, null, 'server');
+  for (const [k, v] of g.deferred || []) put(k, v.chars, null, 'server');
+  for (const [k, v] of g.mcp || []) put(k, v.chars, null, 'server');
+  for (const [k, n] of toolCount) put(k, 0, plural(n, 'tool'), 'server');
+  for (const [k, v] of g.skills || []) put(k, v.chars, plural(v.count, 'skill'), 'plugin');
+  for (const [k, v] of g.agents || []) put(k, v.chars, plural(v.count, 'agent'), 'plugin');
 
   const rows = [];
   for (const [k, v] of src) {
-    const label = k === 'built-in' ? 'Built-in tools' : k.startsWith('(') ? 'Your own and built-in skills, agents' : shortName(k, a.names);
-    rows.push({ label, detail: v.parts.join(' · '), tokens: toTok(v.chars), off: canTurnOff(k) });
+    const tech = k === 'built-in' || k.startsWith('(') ? '' : shortName(k, a.names);
+    const label = plainName(k, a.names, v.kind);
+    const detail = [tech && tech !== label && !label.includes(tech) ? tech : '', ...v.parts].filter(Boolean).join(' · ');
+    rows.push({ label, detail, tokens: toTok(v.chars), off: canTurnOff(k) });
   }
   const sys = a.start.find(s => s.key === 'system');
-  if (sys) rows.push({ label: 'Claude Code system prompt', detail: 'core instructions', tokens: toTok(sys.chars), off: false });
-  for (const [k, v] of g.hooks || []) rows.push({ label: `Hook: ${k}`, detail: 'text added at the start', tokens: toTok(v.chars), off: true });
+  if (sys) rows.push({ label: "Claude Code's instructions", detail: 'always sent', tokens: toTok(sys.chars), off: false });
+  for (const [k, v] of g.hooks || []) rows.push({ label: `${k} hook`, detail: 'text a hook adds', tokens: toTok(v.chars), off: true });
   rows.sort((x, y) => y.tokens - x.tokens);
 
   const kept = rows.slice(0, VIEW_MAX_ROWS);
   const rest = rows.slice(VIEW_MAX_ROWS);
   if (rest.length) {
-    kept.push({ label: `${rest.length} smaller sources`, detail: clip(rest.map(r => r.label).join(', '), 120),
+    kept.push({ label: `${rest.length} small things`, detail: clip(rest.map(r => r.label).join(', '), 90),
       tokens: rest.reduce((n, r) => n + r.tokens, 0), off: false });
   }
   const other = a.first.tokens - rows.reduce((n, r) => n + r.tokens, 0);
-  if (other > 0) kept.push({ label: 'Your first message, memory, other', detail: 'CLAUDE.md, git status and the like', tokens: other, off: false });
+  if (other > 0) kept.push({ label: 'Your first message, memory and project notes', detail: 'CLAUDE.md, git status', tokens: other, off: false });
 
   return {
     session: path.basename(transcriptPath, '.jsonl'),
@@ -956,12 +988,309 @@ function viewData(a, transcriptPath, cwd) {
     cachePct: Math.round((a.cacheRead / Math.max(a.totalSent, 1)) * 100),
     recorded: a.start.length > 0,
     rows: kept,
-    outputs: a.items.slice(0, 8).map(i => ({ label: i.label, tokens: toTok(i.chars) })),
+    cuttable: rows.filter(r => r.off).slice(0, 3),
+    bigOutputs: a.items.filter(i => toTok(i.chars) >= 8000).slice(0, 2).map(i => ({ label: i.label.replace(/^mcp__(.+?)__/, '$1 '), tokens: toTok(i.chars) })),
     blocked: a.blocked.length,
     blockedResent: a.blocked.reduce((n, b) => n + b.resent, 0),
-    tips: tips(a, size),
     made: new Date().toISOString(),
   };
+}
+
+/** One chat's totals, read from its transcript without keeping the entries. */
+function sessionSummary(file) {
+  const st = fs.statSync(file);
+  const lines = st.size <= BREAKDOWN_WHOLE_BYTES ? fs.readFileSync(file, 'utf8').split('\n') : null;
+  const entries = [];
+  let title = '';
+  let firstAsk = '';
+  let cwd = '';
+  const take = e => {
+    if (!cwd && typeof e.cwd === 'string') cwd = e.cwd;
+    if (e.type === 'custom-title' && e.customTitle) title = String(e.customTitle);
+    else if (e.type === 'summary' && e.summary && !title) title = String(e.summary);
+    else if (!firstAsk && e.type === 'user') firstAsk = userText(e);
+    if (e.type === 'assistant') entries.push(e);
+  };
+  if (lines) {
+    for (const line of lines) {
+      // Parse only the lines that matter: replies (usage), titles, and user messages until the first ask.
+      if (!/"type":"(assistant|custom-title|summary)"/.test(line) && !(!firstAsk && line.includes('"type":"user"')) && !(!cwd && line.includes('"cwd"'))) continue;
+      try { take(JSON.parse(line)); } catch { /* cut line */ }
+    }
+  } else {
+    readAllEntries(file).forEach(take);
+  }
+  const calls = apiCalls(entries);
+  if (!calls.length) return null;
+  const sub = subagentUsage(file);
+  return {
+    id: path.basename(file, '.jsonl'),
+    file,
+    title: clip(title || firstAsk || 'Untitled chat', 70),
+    project: cwd ? path.basename(carryOverRoot(cwd)) : path.basename(path.dirname(file)),
+    calls: calls.length,
+    start: calls[0].tokens,
+    now: calls[calls.length - 1].tokens,
+    sent: calls.reduce((n, k) => n + k.tokens, 0) + (sub ? sub.sent : 0),
+    last: st.mtimeMs,
+  };
+}
+
+/** Every chat active in the last `days` days, in all projects, biggest first. */
+function recentSessions(days) {
+  const root = path.join(configDir(), 'projects');
+  const since = Date.now() - days * 86400000;
+  const files = [];
+  let dirs = [];
+  try { dirs = fs.readdirSync(root); } catch { return []; }
+  for (const d of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(path.join(root, d)).filter(f => f.endsWith('.jsonl')); } catch { continue; }
+    for (const f of names) {
+      const p = path.join(root, d, f);
+      try { const t = fs.statSync(p).mtimeMs; if (t >= since) files.push({ p, t }); } catch { /* gone */ }
+    }
+  }
+  files.sort((x, y) => y.t - x.t);
+  const out = [];
+  for (const { p } of files.slice(0, SESSIONS_MAX_FILES)) {
+    try { const s = sessionSummary(p); if (s) out.push(s); } catch { /* unreadable */ }
+  }
+  return out.sort((x, y) => y.sent - x.sent);
+}
+
+/** Why a chat cost what it did, in one plain sentence. */
+function sessionWhy(s) {
+  const setup = s.start * s.calls;
+  if (s.calls <= 3) return 'Short chat.';
+  if (setup >= s.sent * 0.5) {
+    return `${s.calls} replies, and each one re-read the ${kTok(s.start)} setup.`;
+  }
+  return `${s.calls} replies, and the chat grew to ${kTok(s.now)}, all re-read on every reply.`;
+}
+
+function daysArg() {
+  const i = process.argv.indexOf('--days');
+  const n = i !== -1 ? Number(process.argv[i + 1]) : NaN;
+  return n > 0 && n <= 90 ? n : 7;
+}
+
+function formatSessions(list, days, currentId) {
+  if (!list.length) return `No chats in the last ${days} days.`;
+  const total = list.reduce((n, s) => n + s.sent, 0);
+  const lines = [`Which chats used the most tokens (last ${days} days, all projects): ${kTok(total)} in ${list.length} chats`, ''];
+  const shown = list.slice(0, 10);
+  const mine = list.find(s => s.id === currentId);
+  if (mine && !shown.includes(mine)) shown.push(mine);
+  shown.forEach(s => {
+    const i = list.indexOf(s);
+    const share = Math.round((s.sent / total) * 100);
+    lines.push(`${String(i + 1).padStart(2)}. ${kTok(s.sent).padStart(6)}  ${String(share).padStart(3)}%  ${s.title}${s.id === currentId ? '  (this chat)' : ''}`);
+    lines.push(`              ${s.project} · ${s.calls} replies · ${ago(Date.now() - s.last)} ago. ${sessionWhy(s)}`);
+  });
+  const diagnosed = shown.filter(s => s.diag);
+  if (diagnosed.length) {
+    lines.push('', 'Why the biggest chats cost so much, and how to fix it (estimates):');
+    for (const s of diagnosed) lines.push('', formatDiagnosis(s));
+  }
+  lines.push('', 'Every reply re-reads the whole chat so far, so long chats cost the most. One chat per task keeps this down.');
+  return lines.join('\n');
+}
+
+function runSessions() {
+  const days = daysArg();
+  const current = pickTranscript(process.cwd());
+  const id = current ? path.basename(current, '.jsonl') : null;
+  const list = recentSessions(days);
+  diagnoseTop(list, id);
+  console.log(formatSessions(list, days, id));
+}
+
+const DIAGNOSE_TOP = 3;
+const SPLIT_EVERY = 100; // replies per chat, for the "start new chats" estimate
+
+/** What kind of output a tool gives, in plain words, with the fix for when it piles up. */
+function outputKind(name) {
+  const n = String(name);
+  if (/screenshot|computer|Browser|chrome|preview_|zoom/i.test(n)) {
+    return { key: 'screens', label: 'Screenshots and pages in the browser', fix: 'Ask Claude to read pages as text instead of taking screenshots, and to take fewer of them.' };
+  }
+  if (/^(Read|NotebookRead)$/.test(n)) {
+    return { key: 'files', label: 'Files Claude read', fix: 'Ask Claude to read only the part of a file it needs (a function or a line range), not whole files.' };
+  }
+  if (/^(Bash|PowerShell|BashOutput)$/.test(n)) {
+    return { key: 'commands', label: 'Command output', fix: 'Ask for shorter command output: only the errors, or the last lines.' };
+  }
+  if (/^(Grep|Glob|LS)$/.test(n)) {
+    return { key: 'search', label: 'Code searches', fix: 'Ask for narrower searches (one folder, file names only).' };
+  }
+  if (/web|fetch|search/i.test(n)) {
+    return { key: 'web', label: 'Web pages and searches', fix: 'Ask for a short summary of a page instead of the whole page.' };
+  }
+  if (/^(Agent|Task)$/.test(n)) {
+    return { key: 'agents', label: 'Subagent reports', fix: 'Ask subagents for a short report.' };
+  }
+  const m = /^mcp__(.+?)__/.exec(n);
+  if (m) {
+    const who = plainName(m[1], null, 'server');
+    return { key: `mcp:${m[1]}`, label: `${who} results`, fix: `Ask ${who} for fewer or shorter results.` };
+  }
+  return { key: n, label: `${n} output`, fix: `Ask for less ${n} output.` };
+}
+
+/** Where the chat was compacted or cleared: the context dropped by more than 30% between calls. */
+function resets(calls) {
+  const out = [];
+  for (let i = 1; i < calls.length; i++) if (calls[i].tokens < calls[i - 1].tokens * 0.7) out.push(i);
+  return out;
+}
+
+/**
+ * How many calls re-read something added at transcript line `idx`: the calls after it, up to the
+ * next compaction, which drops it from the chat.
+ */
+function callsAfter(calls, idx, drops) {
+  let lo = 0;
+  let hi = calls.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (calls[mid].idx > idx) hi = mid; else lo = mid + 1; }
+  const end = drops.find(d => d > lo);
+  return (end === undefined ? calls.length : end) - lo;
+}
+
+/**
+ * Why one chat cost what it did, split into parts that add up to its total, and what would fix
+ * each. A thing added to the chat is paid for again on every later reply, so its cost is its
+ * size times the replies after it.
+ */
+function diagnoseSession(s) {
+  const entries = readAllEntries(s.file);
+  const cwd = (entries.find(e => typeof e.cwd === 'string') || {}).cwd || '';
+  const a = analyze(entries, cwd);
+  if (!a.first) return null;
+  const calls = a.calls;
+  const n = calls.length;
+  const mainSent = a.totalSent;
+
+  const drops = resets(calls);
+  const kinds = new Map();
+  for (const it of a.items) {
+    const k = outputKind(it.name);
+    const g = kinds.get(k.key) || { ...k, size: 0, cost: 0, count: 0 };
+    const t = toTok(it.chars);
+    g.size += t;
+    g.cost += t * callsAfter(calls, it.idx, drops);
+    g.count++;
+    kinds.set(k.key, g);
+  }
+  // What the conversation itself adds: Claude's writing (replies, code it writes, reasoning) and yours.
+  const talk = { claude: { size: 0, cost: 0 }, you: { size: 0, cost: 0 } };
+  entries.forEach((e, idx) => {
+    if (e.isSidechain || !e.message) return;
+    let chars = 0;
+    let who = null;
+    if (e.type === 'assistant' && Array.isArray(e.message.content)) {
+      who = 'claude';
+      for (const p of e.message.content) {
+        if (!p) continue;
+        if (p.type === 'tool_use') chars += JSON.stringify(p.input || {}).length;
+        else if (typeof p.text === 'string') chars += p.text.length;
+        else if (typeof p.thinking === 'string') chars += p.thinking.length;
+      }
+    } else if (e.type === 'user') {
+      who = 'you';
+      chars = userText(e).length;
+    }
+    if (!who || !chars) return;
+    const t = toTok(chars);
+    talk[who].size += t;
+    talk[who].cost += t * callsAfter(calls, idx, drops);
+  });
+  const setupCost = a.first.tokens * n;
+  const outputs = [...kinds.values()];
+  outputs.push({ key: 'claude', label: 'What Claude wrote (replies, code, reasoning)', fix: '', size: talk.claude.size, cost: talk.claude.cost, count: 0 });
+  outputs.push({ key: 'you', label: 'Your messages', fix: 'Keep messages short: paste only the part of a long document or log you need.', size: talk.you.size, cost: talk.you.cost, count: 0 });
+  // Output sizes are estimates; never let them claim more than what's left after the setup.
+  const room = Math.max(mainSent - setupCost, 0);
+  const raw = outputs.reduce((t, k) => t + k.cost, 0);
+  if (raw > room) for (const k of outputs) k.cost = Math.round((k.cost * room) / raw);
+  outputs.sort((x, y) => y.cost - x.cost);
+  const outputCost = outputs.reduce((t, k) => t + k.cost, 0);
+  const talkCost = Math.max(mainSent - setupCost - outputCost, 0);
+  const sub = s.sent - mainSent;
+
+  const parts = [{ label: `Setup re-read on every reply (${kTok(a.first.tokens)} × ${n})`, cost: setupCost }];
+  for (const k of outputs.slice(0, 5)) {
+    if (k.cost < mainSent * 0.03) continue;
+    const what = k.count ? `${k.count} time${k.count === 1 ? '' : 's'}, ${kTok(k.size)} in all` : `${kTok(k.size)} in all`;
+    parts.push({ label: `${k.label} (${what}), re-read on later replies`, cost: k.cost });
+  }
+  if (talkCost >= mainSent * 0.03) parts.push({ label: 'Other: summaries after compaction, system notes, and what the size estimates miss', cost: talkCost });
+  if (drops.length) parts.compacted = drops.length;
+  if (sub > 0) parts.push({ label: 'Subagents (their own chats)', cost: sub });
+  parts.sort((x, y) => y.cost - x.cost);
+
+  // Fixes, each with what it would have saved in this chat (estimates).
+  const fixes = [];
+  if (n > SPLIT_EVERY) {
+    let split = 0;
+    let base = calls[0].tokens;
+    calls.forEach((c, i) => {
+      if (i % SPLIT_EVERY === 0) base = c.tokens;
+      split += a.first.tokens + Math.max(c.tokens - base, 0);
+    });
+    const saves = Math.max(mainSent - split, 0);
+    if (saves > 0) {
+      fixes.push({ text: `Start a new chat for each task, or about every ${SPLIT_EVERY} replies (say "handoff" first, then "continue" in the new chat).`, saves });
+    }
+  }
+  for (const k of outputs.filter(o => o.fix).slice(0, 2)) {
+    if (k.cost >= mainSent * 0.1) fixes.push({ text: k.fix, saves: Math.round(k.cost / 2), half: true });
+  }
+  const view = viewData(a, s.file, cwd);
+  const cut = view.cuttable.reduce((t, r) => t + r.tokens, 0);
+  if (cut >= 3000) {
+    fixes.push({ text: `In ${s.project}, turn off what it doesn't use: ${view.cuttable.map(r => r.label).join(', ')} (${kTok(cut)} of setup per reply).`, saves: cut * n });
+  }
+  if (a.blocked.length >= 2) {
+    const resent = a.blocked.reduce((t, b) => t + b.resent, 0);
+    fixes.push({ text: `Loosen the hook that blocked ${a.blocked.length} steps; each retry re-read the whole chat.`, saves: resent });
+  }
+  fixes.sort((x, y) => y.saves - x.saves);
+  return { parts, fixes, total: s.sent, compacted: drops.length };
+}
+
+/** Diagnoses the biggest chats (and the current one), skipping any that can't be read. */
+function diagnoseTop(list, currentId) {
+  const picks = list.slice(0, DIAGNOSE_TOP);
+  const mine = list.find(s => s.id === currentId);
+  if (mine && !picks.includes(mine)) picks.push(mine);
+  for (const s of picks) {
+    try { s.diag = diagnoseSession(s); } catch { s.diag = null; }
+  }
+}
+
+function fixNote(f) {
+  return f.half ? ', by halving it' : '';
+}
+
+function formatDiagnosis(s) {
+  const d = s.diag;
+  const lines = [`  Why "${s.title}" used ${kTok(s.sent)}${d.compacted ? ` (compacted ${d.compacted} time${d.compacted > 1 ? 's' : ''})` : ''}:`];
+  for (const p of d.parts) lines.push(`    ${kTok(p.cost).padStart(7)}  ${String(Math.round((p.cost / Math.max(d.total, 1)) * 100)).padStart(3)}%  ${p.label}`);
+  if (d.fixes.length) {
+    lines.push('  How to fix it:');
+    d.fixes.slice(0, 4).forEach((f, i) => lines.push(`    ${i + 1}. ${f.text} Would have saved about ${kTok(f.saves)}${fixNote(f)}.`));
+  }
+  return lines.join('\n');
+}
+
+/** The "why" and "how to fix it" of one chat, for the page. */
+function diagnosisHtml(d) {
+  const top = Math.max(1, ...d.parts.map(p => p.cost));
+  const parts = d.parts.map(p => `<div class="part"><span>${esc(p.label)}</span><span class="pbar"><span style="width:${((p.cost / top) * 100).toFixed(1)}%"></span></span><span class="num">${kTok(p.cost)}</span></div>`).join('');
+  const fixes = d.fixes.slice(0, 4).map(f => `<li>${esc(f.text)} <span class="save">Saves about ${kTok(f.saves)}${esc(fixNote(f))}</span></li>`).join('');
+  return `<div class="diag"><div class="dh">Why it used so much${d.compacted ? ` <span class="sub">(compacted ${d.compacted}×)</span>` : ''}</div>${parts}` +
+    (fixes ? `<div class="dh">How to fix it</div><ol>${fixes}</ol>` : '') + '</div>';
 }
 
 /** Text from the transcript, safe to put in HTML text and attributes. */
@@ -970,106 +1299,99 @@ function esc(s) {
 }
 
 /**
- * A self-contained page: no network, no external files. Everything is written into the HTML, so
- * it reads the same in previews that don't run scripts (the Claude app shows local files that
- * way). The script only adds the toggles and the slider. Transcript text is escaped.
+ * A self-contained page in plain words: no network, no scripts, so it reads the same in the
+ * Claude app's preview as in a browser. Transcript text is escaped.
  */
-function renderHtml(data) {
+function renderHtml(data, sessions, days) {
   const pct = t => Math.round((t / data.window) * 100);
-  const made = new Date(data.made);
-  const two = n => String(n).padStart(2, '0');
-  const when = `${made.getFullYear()}-${two(made.getMonth() + 1)}-${two(made.getDate())} ${two(made.getHours())}:${two(made.getMinutes())}`;
-  const max = Math.max(1, ...data.rows.map(r => r.tokens));
-  const color = r => (r.off ? 'var(--on)' : 'var(--fix)');
+  const total = sessions.reduce((n, s) => n + s.sent, 0);
+  const maxSent = Math.max(1, ...sessions.map(s => s.sent));
+  const bar = (w, color) => `<div class="track"><div class="fill" style="width:${Math.max(w, 0.5).toFixed(1)}%;background:${color}"></div></div>`;
 
-  const stack = data.rows.map((r, i) =>
-    `<div class="seg" data-i="${i}" title="${esc(r.label)} ${kTok(r.tokens)}" style="flex-grow:${r.tokens};background:${color(r)}"></div>`).join('');
-  const rows = data.rows.map((r, i) => `<div class="row" data-i="${i}">` +
-    (r.off ? `<input type="checkbox" id="r${i}" checked aria-label="Keep ${esc(r.label)}">` : '<span class="lock" title="Fixed or shared">—</span>') +
-    `<${r.off ? `label for="r${i}"` : 'div'} class="name"><div>${esc(r.label)}</div><div class="sub">${esc(r.detail)}</div></${r.off ? 'label' : 'div'}>` +
-    `<div class="track"><div class="fill" style="width:${((r.tokens / max) * 100).toFixed(1)}%;background:${color(r)}"></div></div>` +
-    `<div class="tk">${kTok(r.tokens)}</div></div>`).join('\n');
-  const canCut = data.rows.filter(r => r.off).reduce((n, r) => n + r.tokens, 0);
+  const shown = sessions.slice(0, 10);
+  const mine = sessions.find(s => s.id === data.session);
+  if (mine && !shown.includes(mine)) shown.push(mine);
+  const chatRows = shown.map(s => {
+    const me = s.id === data.session;
+    return `<div class="chat${me ? ' me' : ''}"><div class="top"><span class="title">${esc(s.title)}${me ? '<span class="tag">this chat</span>' : ''}</span><span class="num">${kTok(s.sent)}</span></div>` +
+      bar((s.sent / maxSent) * 100, me ? 'var(--on)' : 'var(--fix)') +
+      `<div class="sub">${esc(s.project)} · ${s.calls} replies · ${esc(ago(Date.now() - s.last))} ago · ${Math.round((s.sent / Math.max(total, 1)) * 100)}% of all. ${esc(sessionWhy(s))}</div>` +
+      (s.diag ? diagnosisHtml(s.diag) : '') + '</div>';
+  }).join('\n');
+  const chatsSec = sessions.length ? `
+<section><h2>1. Which chats used the most</h2>
+<p>All your chats in the last ${days} days: <b>${kTok(total)}</b> tokens across ${sessions.length} chats. Every time Claude replies, it re-reads the whole chat so far, so <b>long chats cost the most</b>. The biggest ones show why, and how to fix it (estimates).</p>
+${chatRows}</section>` : '';
 
-  const startSec = data.recorded ? `
-<h2>What every call re-sends</h2>
-<div class="note">Orange rows are ones you can turn off: about <b>${kTok(canCut)}</b> of the ${kTok(data.start)} each call re-sends.<span class="js-only"> Untick them to see what you'd save.</span></div>
-<div id="stack" role="img" aria-label="Starting context split by source">${stack}</div>
-<div class="legend"><span><span class="sw" style="background:var(--on)"></span>You can turn it off</span><span><span class="sw" style="background:var(--fix)"></span>Fixed or shared</span></div>
-<div id="rows">
-${rows}
-</div>
-<div class="slider js-only"><label for="calls">Calls in a chat</label><input type="range" id="calls" min="1" step="1" max="${Math.max(300, data.calls * 2)}" value="${Math.max(data.calls, 1)}"><b id="callsOut">${data.calls}</b></div>
-<div class="note" id="saveNote">This chat's ${data.calls} calls re-sent about <b>${kTok(data.start * data.calls)}</b> of setup. Turning off every orange row would have saved about <b>${kTok(canCut * data.calls)}</b>.</div>`
-    : `<h2>What every call re-sends</h2><div class="note">This Claude Code version does not record what the ${kTok(data.start)} starting context is made of.</div>`;
+  const convo = Math.max(data.now - data.start, 0);
+  const thisSec = `
+<section><h2>${sessions.length ? '2. ' : ''}Why this chat costs so much</h2>
+<p>Before each reply, Claude re-reads two things:</p>
+<div class="split"><div style="flex-grow:${data.start};background:var(--fix)"></div><div style="flex-grow:${convo || 0.001};background:var(--on)"></div></div>
+<div class="legend"><span><span class="sw" style="background:var(--fix)"></span>Setup, the same in every chat: <b>${kTok(data.start)}</b></span><span><span class="sw" style="background:var(--on)"></span>This conversation so far: <b>${kTok(convo)}</b></span></div>
+<p>That's <b>${kTok(data.now)}</b> per reply now (${pct(data.now)}% of the ${kTok(data.window)} limit). Over ${data.calls} replies it adds up to <b>${kTok(data.sent)}</b>.</p></section>`;
 
-  const outSec = data.outputs.length || data.blocked ? `<h2>Biggest tool outputs</h2>
-<div class="note">These stay in the context for the rest of the chat.</div>
-<ul class="out-list">${data.outputs.map(o => `<li><span class="tk">${kTok(o.tokens)}</span><span>${esc(o.label)}</span></li>`).join('')}</ul>` +
-    (data.blocked ? `<div class="note">Tool calls blocked by hooks: ${data.blocked}. Each retry re-sent the whole context (about ${kTok(data.blockedResent)} in all).</div>` : '') : '';
-  const tipSec = data.tips.length ? `<h2>How to use fewer tokens</h2><ol>${data.tips.map(t => `<li>${esc(t)}</li>`).join('')}</ol>` : '';
+  const maxRow = Math.max(1, ...data.rows.map(r => r.tokens));
+  const setupRows = data.rows.map(r => `<div class="row"><div><div>${esc(r.label)}</div><div class="sub">${esc(r.detail)}</div></div>` +
+    bar((r.tokens / maxRow) * 100, r.off ? 'var(--on)' : 'var(--fix)') +
+    `<div class="num">${kTok(r.tokens)}</div><div class="${r.off ? 'can' : 'fixed'}">${r.off ? 'You can turn off' : 'Always there'}</div></div>`).join('\n');
+  const setupSec = data.recorded ? `
+<section><h2>${sessions.length ? '3. ' : ''}What's in the ${kTok(data.start)} setup</h2>
+<p>This is sent with every reply, in every chat in this project. The orange ones are connectors and plugins you can turn off where you don't need them.</p>
+${setupRows}</section>` : '';
 
-  const js = JSON.stringify({ start: data.start, tokens: data.rows.map(r => r.tokens) }).replace(/</g, '\\u003c');
+  const cut = data.cuttable.reduce((n, r) => n + r.tokens, 0);
+  const todo = [];
+  if (data.calls >= 40 || data.now >= data.start * 2) {
+    todo.push(`<b>Start a new chat for each new task.</b> This chat re-reads ${kTok(data.now)} per reply; a new one starts at ${kTok(data.start)}.`);
+  }
+  if (cut >= 3000) {
+    todo.push(`<b>Turn off what you don't use here:</b> ${data.cuttable.map(r => `${esc(r.label)} (${kTok(r.tokens)})`).join(', ')}. That saves about ${kTok(cut)} on every reply.`);
+  }
+  if (data.bigOutputs.length) {
+    todo.push(`<b>Ask for less output.</b> ${data.bigOutputs.map(o => `${esc(o.label)} added ${kTok(o.tokens)}`).join('; ')}, and it stays for the rest of the chat. Ask for the part you need.`);
+  }
+  if (data.blocked >= 2) {
+    todo.push(`<b>Check your hooks.</b> They blocked ${data.blocked} steps, and each retry re-read the whole chat (${kTok(data.blockedResent)} in all).`);
+  }
+  const todoSec = todo.length ? `<section><h2>What you can do</h2><ol>${todo.map(t => `<li>${t}</li>`).join('')}</ol></section>` : '';
+
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>Where this chat's tokens go</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Where your tokens go</title>
 <style>
-:root{--bg:#fafaf8;--ink:#1a1a1a;--ink2:#666;--ink3:#878787;--line:rgba(11,11,11,.1);--tint:#f1efe8;--on:#f47230;--fix:#b4b2a9;color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#131313;--ink:#efefef;--ink2:#9c9c9c;--ink3:#878787;--line:rgba(255,255,255,.1);--tint:#262624;--on:#e76624;--fix:#5f5e5a}}
+:root{--bg:#fafaf8;--ink:#1a1a1a;--ink2:#5f5e5a;--ink3:#878787;--line:rgba(11,11,11,.1);--tint:#f1efe8;--on:#f47230;--fix:#b4b2a9;--onbg:#fdebe2;--onink:#993c1d;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#131313;--ink:#efefef;--ink2:#b4b2a9;--ink3:#878787;--line:rgba(255,255,255,.1);--tint:#262624;--on:#e76624;--fix:#5f5e5a;--onbg:#3a2218;--onink:#f5c4b3}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:760px;margin:0 auto;padding:2rem 1.25rem 3rem}h1{font-size:22px;font-weight:500;margin:0}h2{font-size:16px;font-weight:500;margin:2rem 0 .5rem}
-.meta{color:var(--ink3);font-size:12px;margin:.25rem 0 1.5rem}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
-.kpi{background:var(--tint);border-radius:8px;padding:.9rem 1rem}.kpi .l{font-size:13px;color:var(--ink2)}.kpi .v{font-size:24px;font-weight:500;font-variant-numeric:tabular-nums}
-#stack{display:flex;height:30px;border-radius:6px;overflow:hidden;margin:.75rem 0 .5rem}.seg{height:100%;border-right:2px solid var(--bg);transition:flex-grow .3s}
-.legend{display:flex;gap:16px;font-size:12px;color:var(--ink2);flex-wrap:wrap}.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
-#rows{margin-top:.75rem}.row{display:grid;grid-template-columns:22px minmax(0,220px) minmax(0,1fr) 64px;gap:10px;align-items:center;padding:7px 0;border-top:.5px solid var(--line);font-size:14px}
-.row label{cursor:pointer}.sub{font-size:12px;color:var(--ink3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.track{height:12px;background:var(--tint);border-radius:3px;overflow:hidden}.fill{height:100%;border-radius:0 3px 3px 0}
-.tk{text-align:right;font-variant-numeric:tabular-nums}.row.out .name,.row.out .tk{color:var(--ink3);text-decoration:line-through}.row.out .fill{opacity:.3}
-.lock{color:var(--ink3);font-size:12px;text-align:center}
-html:not(.js) .js-only,html:not(.js) .row input{visibility:hidden}html:not(.js) .slider{display:none}
-.slider{display:flex;gap:12px;align-items:center;margin:1.25rem 0 .5rem;font-size:14px;color:var(--ink2)}.slider input{flex:1}
-.note{font-size:14px;color:var(--ink2)}.note b{color:var(--ink);font-weight:500}
-ol,ul{padding-left:1.25rem;margin:.25rem 0}li{margin:.35rem 0}.out-list li{display:flex;gap:12px}.out-list .tk{min-width:56px}
-.foot{margin-top:2rem;font-size:12px;color:var(--ink3)}
+main{max-width:720px;margin:0 auto;padding:2rem 1.25rem 3rem}h1{font-size:24px;font-weight:500;margin:0 0 .25rem}h2{font-size:18px;font-weight:500;margin:2.25rem 0 .5rem}
+p{margin:.25rem 0 .75rem;color:var(--ink2)}p b,li b{color:var(--ink);font-weight:500}
+.lead{font-size:16px}
+.chat{padding:10px 0;border-top:.5px solid var(--line)}.chat .top{display:flex;justify-content:space-between;gap:12px}.chat .title{font-weight:500}
+.chat.me .title{color:var(--onink)}.tag{font-size:11px;background:var(--onbg);color:var(--onink);border-radius:4px;padding:1px 6px;margin-left:8px;vertical-align:2px}
+.track{height:10px;background:var(--tint);border-radius:3px;overflow:hidden;margin:5px 0}.fill{height:100%;border-radius:0 3px 3px 0}
+.sub{font-size:12.5px;color:var(--ink3)}.num{font-variant-numeric:tabular-nums;font-weight:500;white-space:nowrap}
+.split{display:flex;height:28px;border-radius:6px;overflow:hidden;margin:.5rem 0}.split div{border-right:2px solid var(--bg)}
+.legend{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--ink2);margin-bottom:.5rem}.legend b{color:var(--ink);font-weight:500}
+.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+.row{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr) 56px 120px;gap:12px;align-items:center;padding:8px 0;border-top:.5px solid var(--line);font-size:14px}
+.row .num{text-align:right}.can,.fixed{font-size:12px;border-radius:4px;padding:2px 8px;text-align:center}.can{background:var(--onbg);color:var(--onink)}.fixed{background:var(--tint);color:var(--ink2)}
+ol{padding-left:1.25rem}li{margin:.6rem 0;color:var(--ink2)}
+.foot{margin-top:2.5rem;font-size:12px;color:var(--ink3)}
+.diag{margin:.6rem 0 .4rem;padding:.75rem 1rem;background:var(--tint);border-radius:8px;font-size:13.5px}.dh{font-weight:500;margin:.25rem 0 .4rem}
+.part{display:grid;grid-template-columns:minmax(0,1fr) 110px 56px;gap:10px;align-items:center;padding:2px 0;color:var(--ink2)}
+.pbar{height:8px;background:var(--bg);border-radius:3px;overflow:hidden}.pbar span{display:block;height:100%;background:var(--fix)}
+.part .num{text-align:right;color:var(--ink)}.diag ol{margin:.25rem 0}.diag li{margin:.35rem 0}.save{color:var(--onink);font-weight:500;white-space:nowrap}
 </style></head><body><main>
-<h1>Where this chat's tokens go</h1>
-<div class="meta">${esc(data.session)} · ${esc(data.model)} · ${kTok(data.window)} window · ${when}</div>
-<div class="kpis">
-<div class="kpi"><div class="l">Starts with</div><div class="v">${kTok(data.start)}</div></div>
-<div class="kpi"><div class="l">Context now</div><div class="v">${kTok(data.now)} (${pct(data.now)}%)</div></div>
-<div class="kpi"><div class="l">Claude calls</div><div class="v">${data.calls}</div></div>
-<div class="kpi"><div class="l">Tokens sent in total</div><div class="v">${kTok(data.sent)}</div></div>
-</div>
-${startSec}
-${outSec}
-${tipSec}
-<div class="foot">Sizes are estimates (about 3.5 characters per token) from what Claude Code recorded in this chat's transcript. ${data.cachePct}% of the tokens sent were re-read from cache. Made by context-guard. Nothing on this page was sent anywhere.</div>
-</main>
-<script>
-(function(){
-var D=${js};if(!document.getElementById('calls'))return;
-document.documentElement.className='js';
-var fmt=function(t){return t>=1e6?(t/1e6).toFixed(1)+'M':t>=1000?(t/1000).toFixed(1)+'k':String(Math.round(t))};
-var on=D.tokens.map(function(){return true}),slider=document.getElementById('calls');
-function update(){
-  var calls=+slider.value,saved=0;
-  D.tokens.forEach(function(t,i){if(!on[i])saved+=t;var s=document.querySelector('.seg[data-i="'+i+'"]');s.style.flexGrow=on[i]?t:0.0001;s.style.borderRightWidth=on[i]?'2px':'0'});
-  document.getElementById('callsOut').textContent=calls;
-  var n=document.getElementById('saveNote'),b=function(x){var e=document.createElement('b');e.textContent=x;return e};
-  n.textContent='';n.append('A chat of '+calls+' calls re-sends ',b(fmt((D.start-saved)*calls)),' of setup.');
-  if(saved>0)n.append(' Turning off what you unticked saves ',b(fmt(saved*calls)),' ('+fmt(saved)+' per call).');
-}
-document.querySelectorAll('.row input').forEach(function(box){
-  var i=+box.closest('.row').getAttribute('data-i');
-  box.onchange=function(){on[i]=box.checked;box.closest('.row').classList.toggle('out',!box.checked);update()};
-});
-slider.oninput=update;update();
-})();
-</script></body></html>
+<h1>Where your tokens go</h1>
+<p class="lead">Claude doesn't remember a chat between replies. Each time it answers, it reads the <b>whole chat again</b>, plus a fixed setup. That's what uses your tokens.</p>
+${chatsSec}
+${thisSec}
+${setupSec}
+${todoSec}
+<div class="foot">Sizes of the setup parts are estimates (about 3.5 characters per token); totals come from Claude Code's own counts. ${data.cachePct}% of this chat's tokens were re-read from cache, which costs less. Made by context-guard on ${esc(new Date(data.made).toLocaleString())}. Nothing on this page was sent anywhere.</div>
+</main></body></html>
 `;
 }
 
@@ -1104,8 +1426,10 @@ function runBreakdown() {
   if (process.argv.includes('--html') && a.first) {
     const out = htmlPath(cwd);
     fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.writeFileSync(out, renderHtml(viewData(a, file, cwd)));
-    console.log(`\nInteractive view saved: ${out}`);
+    const list = recentSessions(daysArg());
+    diagnoseTop(list, path.basename(file, '.jsonl'));
+    fs.writeFileSync(out, renderHtml(viewData(a, file, cwd), list, daysArg()));
+    console.log(`\nToken page saved: ${out}`);
   }
 }
 
@@ -1132,7 +1456,9 @@ function hookArg() {
   return i !== -1 ? process.argv[i + 1] : null;
 }
 
-if (process.argv.includes('--breakdown')) {
+if (process.argv.includes('--sessions')) {
+  runSessions();
+} else if (process.argv.includes('--breakdown')) {
   runBreakdown();
 } else if (process.argv.includes('--report')) {
   runReport();
