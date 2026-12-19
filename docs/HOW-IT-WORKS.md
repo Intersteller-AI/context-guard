@@ -139,6 +139,12 @@ Warning on every message after 60% would be noise, and people would learn to ign
 - If usage drops **below the lowest level** (after `/compact` or `/clear`), it resets to `0`, so the warnings work again for the rest of the session.
 - One file per session, so parallel chats don't interfere with each other.
 
+### Compact nudges (by size)
+
+Added in v1.5. In a 1M window the first percent warning comes at 600k tokens, but every reply re-sends the whole chat, so a chat gets expensive long before that. So the same state file also keeps `nudged`: how many multiples of `CONTEXT_GUARD_COMPACT_AT` (200k by default) the chat has passed. Each time it passes a new one (200k, 400k), the user sees a one-line note and Claude is asked to end its reply with a ready-to-paste `/compact keep: …` command, filled in from the conversation (goal, decisions, files, open problems, next steps). Claude never runs it: only the user can. Nudges stop where the first percent warning starts, so in a 200k window, where 60% comes first, there are none. When the chat shrinks (after `/compact`), `nudged` drops with it, so the nudges work again.
+
+Why `/compact` and not a new chat: it keeps the user in the same chat (no pile of chats, nothing to carry over by hand), while the next reply re-reads a summary instead of the whole history.
+
 ## Talking to the user and to Claude
 
 When it warns, the script prints one JSON object:
