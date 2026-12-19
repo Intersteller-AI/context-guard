@@ -11,7 +11,9 @@
  *
  * Hook modes (JSON on stdin, chosen with --hook or the input's hook_event_name):
  *   --hook prompt         UserPromptSubmit. Measure context usage, warn once per threshold;
- *                         at the top level ask Claude to save a handoff file. (Default mode.)
+ *                         at the top level ask Claude to save a handoff file. Before that, once
+ *                         the chat is big (200k by default), ask Claude to suggest a /compact
+ *                         with a note on what to keep. (Default mode.)
  *   --hook pre-compact    PreCompact. Save a mechanical snapshot of the session before
  *                         compaction drops detail.
  *   --hook session-start  SessionStart. Offer the newest handoff/snapshot for this project
@@ -32,6 +34,9 @@
  *                                   autoCompactWindow setting (per model, then global), else
  *                                   200000, or 1000000 once usage passes 200k
  *   CONTEXT_GUARD_THRESHOLDS        comma-separated percents (default: 60,80,90)
+ *   CONTEXT_GUARD_COMPACT_AT        chat size in tokens at which to suggest /compact with a
+ *                                   ready-made note, and again at each multiple (default 200000;
+ *                                   0 turns it off). Only used below the first percent warning.
  *   CONTEXT_GUARD_DISABLE=1         turn every hook off
  *   CONTEXT_GUARD_HANDOFF=0         turn off carry-over (handoff file, snapshot, new-chat offer)
  *   CONTEXT_GUARD_HANDOFF_MAX_AGE_HOURS  how old a handoff may be and still be offered (default 72)
@@ -153,6 +158,14 @@ function windowSize(tokens, model, cwd) {
     : { size: 200000, source: 'default' };
 }
 
+/** Chat size (tokens) at which to suggest /compact, and again at each multiple. 0 = off. */
+function compactAt() {
+  const v = process.env.CONTEXT_GUARD_COMPACT_AT;
+  if (v !== undefined && v.trim() === '0') return 0;
+  const n = Number(v);
+  return n >= 10000 ? n : 200000;
+}
+
 function thresholds() {
   const raw = process.env.CONTEXT_GUARD_THRESHOLDS || '60,80,90';
   return raw.split(',').map(Number).filter(n => n > 0 && n < 100).sort((a, b) => a - b);
@@ -259,11 +272,26 @@ function message(pct, used, size, level, levels) {
              : 'Ask Claude for a handoff summary first, then paste it into the new chat.');
   }
   if (level >= (levels[levels.length - 2] || top)) {
-    return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Wrap up the current task and plan to start a new chat soon. ` +
+    return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Wrap up the current task, or type /compact to keep going here for less; plan a new chat for the next topic. ` +
       (carry ? 'Say "handoff" to save one your next chat can pick up.' : 'Ask Claude for a handoff summary to carry over.');
   }
-  return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Still fine, but if you're switching topics, a new chat will give sharper answers. ` +
+  return `Context ${pct}% full (${usedK}k/${sizeK}k tokens). Still fine. To keep going here for less, type /compact; if you're switching topics, a new chat gives sharper answers. ` +
     'Say "what\'s using my tokens" to see why.';
+}
+
+/** The nudge to compact a big chat, for the user and for Claude. */
+function compactNudge(tokens) {
+  const k = Math.round(tokens / 1000);
+  return {
+    systemMessage: `context-guard: This chat is ${k}k tokens, and Claude re-reads all of it before every reply. ` +
+      'To keep working here for less, type /compact with a note on what to keep. Claude suggests one at the end of its reply.',
+    note: `[context-guard] This chat's context is ${tokens} tokens, and every reply re-sends all of it. ` +
+      'Answer the user\'s message normally first. Then end your reply with: one short line saying the chat is about ' +
+      `${k}k tokens and that compacting keeps them in this same chat while cutting what each reply costs; ` +
+      'then, alone in a code block, a ready-to-paste command: /compact keep: <the goal>; <decisions made, and why>; ' +
+      '<files changed>; <what is broken or open>; <next steps>. Fill it in from this conversation: under 60 words, ' +
+      'concrete names, paths and numbers, nothing generic. Do not run /compact or start a new chat yourself.',
+  };
 }
 
 function handoffInstruction(input) {
@@ -291,16 +319,33 @@ function onPrompt(input) {
   const sp = statePath(input.session_id);
   let state = { warned: 0 };
   try { state = JSON.parse(fs.readFileSync(sp, 'utf8')); } catch { /* first run */ }
+  const before = JSON.stringify(state);
+  const save = () => { if (JSON.stringify(state) !== before) fs.writeFileSync(sp, JSON.stringify(state)); };
+
+  // Size nudges: suggest /compact at each multiple of compactAt, as long as that comes before the
+  // first percent warning (in a small window the percent warnings already cover it).
+  const step = compactAt();
+  const firstWarn = (levels[0] / 100) * size;
+  const sizeLevel = step && step < firstWarn ? Math.floor(Math.min(usage.tokens, firstWarn - 1) / step) : 0;
+  if (sizeLevel < (state.nudged || 0)) state.nudged = sizeLevel; // shrank (compact/clear): re-arm
 
   // Usage dropped (after /compact or /clear): re-arm the warnings.
   if (pct < levels[0]) {
-    if (state.warned) fs.writeFileSync(sp, JSON.stringify({ warned: 0 }));
+    if (state.warned) state.warned = 0;
+    if (sizeLevel > (state.nudged || 0)) {
+      state.nudged = sizeLevel;
+      save();
+      const n = compactNudge(usage.tokens);
+      return { systemMessage: `${n.systemMessage}`, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: n.note } };
+    }
+    save();
     return null;
   }
 
   const crossed = levels.filter(l => pct >= l).pop();
-  if (crossed <= (state.warned || 0)) return null; // already warned at this level
-  fs.writeFileSync(sp, JSON.stringify({ warned: crossed }));
+  if (crossed <= (state.warned || 0)) { save(); return null; } // already warned at this level
+  state.warned = crossed;
+  save();
 
   const top = crossed >= levels[levels.length - 1];
   const carry = carryOverEnabled();

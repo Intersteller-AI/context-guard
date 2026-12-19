@@ -69,6 +69,7 @@ context-guard does exactly that and nothing more.
 | | |
 |---|---|
 | 📏 **Measures exactly** | Reads the real token count from Claude Code's session log. No estimating. |
+| 🗜️ **Suggests /compact before it gets expensive** | In a big window (1M), once a chat passes 200k tokens, Claude ends its reply with a ready-to-paste `/compact keep: …` note written from your chat. You stay in the same chat; each reply gets much cheaper. |
 | 🔔 **Warns at 60 / 80 / 90%** | Once per level, so it never repeats itself. It re-arms after `/compact` or `/clear`. |
 | 🧠 **Knows your window size** | Reads your Claude Code `autoCompactWindow` setting (per model), so 200k and 1M setups both work. |
 | 💬 **Claude reminds you too** | At each warning, Claude adds a one-line reminder at the end of its reply. |
@@ -152,7 +153,8 @@ Once installed you don't need to do anything. Keep working, and:
 | Usage | What happens |
 |---|---|
 | under 60% | Nothing. Keep going. |
-| **60%** | Gentle note: still fine, but a topic switch deserves a new chat. |
+| **200k tokens** (1M window), then 400k, … | Claude suggests a `/compact` with a note on what to keep, written from your chat. Paste it to keep working in the same chat for much less. |
+| **60%** | Gentle note: still fine. Type `/compact` to keep going here for less; a topic switch deserves a new chat. |
 | **80%** | Wrap up the current task. Say *"handoff"* whenever you're ready. |
 | **90%** | Claude saves a handoff automatically and tells you to start a new chat. |
 
@@ -227,6 +229,7 @@ All settings are optional. Set them in the `env` block of `~/.claude/settings.js
 | Variable | Default | Meaning |
 |---|---|---|
 | `CONTEXT_GUARD_THRESHOLDS` | `60,80,90` | Percentages to warn at. The last one is the "start a new chat now" level. |
+| `CONTEXT_GUARD_COMPACT_AT` | `200000` | Chat size in tokens at which Claude suggests `/compact` with a ready note, and again at each multiple. Only used while it comes before the first percent warning (so in practice with a 1M window). `0` turns it off. |
 | `CONTEXT_GUARD_WINDOW` | auto-detected | Forces a window size in tokens. Normally you don't need it (see below). |
 | `CONTEXT_GUARD_DISABLE` | unset | Set it to `1` to turn every hook off without uninstalling. |
 | `CONTEXT_GUARD_HANDOFF` | on | Set it to `0` to keep only the warnings: no handoff file, no snapshot, no offer in new chats. |

@@ -186,6 +186,52 @@ test('usage above 200k with no settings assumes 1M', () => {
   eq(windowOf(sandbox({ lines: [assistant(M, 250000)] }).run(ALWAYS)), 1000000, 'window');
 });
 
+console.log('\nCompact nudge: a big chat in a big window');
+const BIG = { CONTEXT_GUARD_WINDOW: '1000000' };
+const nudgeOf = out => out && /type \/compact/.test(out.systemMessage) && /\/compact keep:/.test(out.hookSpecificOutput.additionalContext);
+test('suggests /compact with a ready note once the chat passes 200k', () => {
+  const out = sandbox({ lines: [assistant(M, 210000)] }).run(BIG);
+  if (!nudgeOf(out)) throw new Error(JSON.stringify(out));
+  if (!/210k tokens/.test(out.systemMessage)) throw new Error(out.systemMessage);
+  if (!/Do not run \/compact/.test(out.hookSpecificOutput.additionalContext)) throw new Error('Claude must not compact by itself');
+});
+test('nudges once per size step, again at the next one', () => {
+  const s = sandbox({ lines: [assistant(M, 210000)] });
+  if (!nudgeOf(s.run(BIG))) throw new Error('first nudge');
+  s.setTranscript([assistant(M, 300000)]);
+  eq(s.run(BIG), null, 'same step');
+  s.setTranscript([assistant(M, 410000)]);
+  if (!nudgeOf(s.run(BIG))) throw new Error('second step');
+});
+test('re-arms after the chat is compacted', () => {
+  const s = sandbox({ lines: [assistant(M, 210000)] });
+  s.run(BIG);
+  s.setTranscript([assistant(M, 40000)]);
+  eq(s.run(BIG), null, 'after compact');
+  s.setTranscript([assistant(M, 220000)]);
+  if (!nudgeOf(s.run(BIG))) throw new Error('should nudge again after growing back');
+});
+test('the percent warnings take over at 60%', () => {
+  const s = sandbox({ lines: [assistant(M, 650000)] });
+  const out = s.run(BIG);
+  if (!out || !/Context 65% full/.test(out.systemMessage)) throw new Error(JSON.stringify(out));
+  if (!/type \/compact/.test(out.systemMessage)) throw new Error('60% warning should mention /compact');
+});
+test('no size nudge in a 200k window (the percent warnings come first)', () => {
+  eq(sandbox({ lines: [assistant(M, 110000)] }).run({ CONTEXT_GUARD_WINDOW: '200000' }), null, 'output');
+});
+test('CONTEXT_GUARD_COMPACT_AT sets the size, and 0 turns it off', () => {
+  if (!nudgeOf(sandbox({ lines: [assistant(M, 120000)] }).run({ ...BIG, CONTEXT_GUARD_COMPACT_AT: '100000' }))) throw new Error('custom size');
+  eq(sandbox({ lines: [assistant(M, 210000)] }).run({ ...BIG, CONTEXT_GUARD_COMPACT_AT: '0' }), null, 'off');
+});
+test('a size nudge does not stop the 60% warning later', () => {
+  const s = sandbox({ lines: [assistant(M, 450000)] });
+  if (!nudgeOf(s.run(BIG))) throw new Error('nudge');
+  s.setTranscript([assistant(M, 620000)]);
+  const out = s.run(BIG);
+  if (!out || !/Context 62% full/.test(out.systemMessage)) throw new Error(JSON.stringify(out));
+});
+
 console.log('\nCarry-over: handoff at the top level');
 test('90% note asks Claude to save the handoff file with the session marker', () => {
   const s = sandbox({ lines: [assistant(M, 185000)] });

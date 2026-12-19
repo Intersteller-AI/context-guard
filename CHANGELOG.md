@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-19
+
+### Added
+- **Suggests `/compact` before a chat gets expensive.** In a big window (1M), the first warning used to come at 60%, which is 600k tokens, after hundreds of replies that each re-read the whole chat. Now, once a chat passes 200k tokens (and again at 400k), Claude ends its reply with a ready-to-paste `/compact keep: …` note written from your chat: the goal, decisions, files, open problems and next steps. You stay in the same chat, and each reply gets much cheaper. Claude never compacts by itself. Set the size with `CONTEXT_GUARD_COMPACT_AT`, or `0` to turn it off.
+- The skill can write that note any time: say "compact" or "what should I keep if I compact".
+
+### Changed
+- The 60% and 80% notes mention `/compact` as the way to keep going in the same chat; a new chat is for a new topic.
+
 ## [1.4.0] - 2026-12-14
 
 ### Added
